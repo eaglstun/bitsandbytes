@@ -52,7 +52,7 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see [Tolerances](#t
 | `int8_mixed_scaled_mm`            | ❌ → `default`                 | composition of the above             | covered via components                             |
 | `int8_double_quant`               | ❌ → `default` (new, [08-fixes](notes/08-fixes.md))       | pure-torch on MPS                    | exact vs cpu; hand-computed values                 |
 | `optimizer_update_32bit`          | ❌ → `default`                 | pure-torch on MPS                    | exact (incl. lion + weight_decay since #1992; [08-fixes](notes/08-fixes.md))  |
-| `optimizer_update_8bit_blockwise` | ❌ → `default` (Phase O1)      | pure-torch on MPS                    | ≤5e-7 fp32, state codes bit-exact (fp32/fp16); rare ±1 bucket flips bf16 |
+| `optimizer_update_8bit_blockwise` | ✅ `mps` (O2) + `default` (O1)  | **native Metal** adam/lion ([09](notes/09-8bit-optimizers.md)); pure-torch for the rest | adam fp32 ≤1.2e-7, lion fp32 p bit-exact; 5.4x vs O1 (4096², adam fp32) |
 
 **Round-trip reconstruction** (quantize→dequantize on MPS vs same on CPU, seeded randn,
 blocksize ∈ {64, 128, 256, 512}, dtypes fp32/fp16/bf16):
@@ -125,7 +125,9 @@ Full write-ups in [08-fixes](notes/08-fixes.md).
   adam/lion/ademamix, coupled for momentum/rmsprop/adagrad). Parity vs the cpu kernel: params
   ≤5e-7, state codes bit-exact for fp32/fp16 inputs; bf16 shows rare ±1 quantization-bucket flips
   (2/4096 measured) from 1-ulp cpu↔mps fp32 differences at bucket midpoints. Covered by
-  `TestOptimizer8bitBlockwiseParity`. Native Metal: [`NEXT_8BIT_OPTIM_PLAN.md`](NEXT_8BIT_OPTIM_PLAN.md).
+  `TestOptimizer8bitBlockwiseParity`. Phase O2 made **adam and lion native** (fused Metal
+  kernel, 5.4x over O1); the rest stay pure torch. See [09-8bit-optimizers](notes/09-8bit-optimizers.md)
+  and the plan, [`NEXT_8BIT_OPTIM_PLAN.md`](NEXT_8BIT_OPTIM_PLAN.md).
 - **Lion weight decay**: the `default` optimizer applied coupled decay; fixed upstream (#1992 / #1993).
 - **`int8_double_quant`**: was CUDA-only, so training an 8-bit layer crashed in backward on mps.
   Filling it exposed an upstream weight-gradient bug (#2112); the fix from upstream #2115 is
@@ -208,6 +210,7 @@ decided, kept verbatim; numbers in them describe the build at the time.
 | [06-bf16-gemm](notes/06-bf16-gemm.md) | Phase M5: bf16 `gemm_4bit` via MPSGraph, end-to-end CogView4-6B numbers |
 | [07-fused-backward](notes/07-fused-backward.md) | Phase M6: `gemm_4bit_backward` |
 | [08-fixes](notes/08-fixes.md) | Resolved findings: Lion, `int8_double_quant`, `dequantize_blockwise.out`, 64-bit counts |
+| [09-8bit-optimizers](notes/09-8bit-optimizers.md) | Phases O1–O2: 8-bit blockwise optimizers, native adam + lion |
 
 Completed specs: [`plans/PORT_PLAN.md`](plans/PORT_PLAN.md) (the overall port) and
 [`plans/NEXT_MATMUL_PLAN.md`](plans/NEXT_MATMUL_PLAN.md) (the 4-bit matmul phases).
