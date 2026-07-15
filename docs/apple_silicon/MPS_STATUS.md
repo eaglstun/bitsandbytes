@@ -52,7 +52,7 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see [Tolerances](#t
 | `int8_mixed_scaled_mm`            | ❌ → `default`                 | composition of the above             | covered via components                             |
 | `int8_double_quant`               | ❌ → `default` (new, [08-fixes](notes/08-fixes.md))       | pure-torch on MPS                    | exact vs cpu; hand-computed values                 |
 | `optimizer_update_32bit`          | ❌ → `default`                 | pure-torch on MPS                    | exact (incl. lion + weight_decay since #1992; [08-fixes](notes/08-fixes.md))  |
-| `optimizer_update_8bit_blockwise` | ❌ (cpu/cuda/xpu, no default)  | **`NotImplementedError`**            | — (gap: 8-bit optimizers unusable on mps)          |
+| `optimizer_update_8bit_blockwise` | ❌ → `default` (Phase O1)      | pure-torch on MPS                    | ≤5e-7 fp32, state codes bit-exact (fp32/fp16); rare ±1 bucket flips bf16 |
 
 **Round-trip reconstruction** (quantize→dequantize on MPS vs same on CPU, seeded randn,
 blocksize ∈ {64, 128, 256, 512}, dtypes fp32/fp16/bf16):
@@ -99,8 +99,6 @@ documented tolerances above are the contract.
 
 ### Open
 
-- **8-bit optimizers are unusable on mps.** `optimizer_update_8bit_blockwise` has no
-  mps/default registration and raises `NotImplementedError`.
 - **N-D input to the int8 row-wise quant.** The `default` `int8_vectorwise_quant` (and so
   `int8_double_quant`) handles 2-D input only (upstream #2062). `MatMul8bitLt` flattens to 2-D
   first, so normal use is unaffected.
@@ -120,6 +118,14 @@ documented tolerances above are the contract.
 
 Full write-ups in [08-fixes](notes/08-fixes.md).
 
+- **8-bit optimizers work on mps since Phase O1 (pure torch, not yet native).**
+  `optimizer_update_8bit_blockwise` used to raise `NotImplementedError`; it now has a
+  device-agnostic `default` registration (`backends/default/ops.py`) porting the cpu
+  reference math (adam/lamb, lion, momentum/lars, rmsprop, adagrad, ademamix; decoupled wd for
+  adam/lion/ademamix, coupled for momentum/rmsprop/adagrad). Parity vs the cpu kernel: params
+  ≤5e-7, state codes bit-exact for fp32/fp16 inputs; bf16 shows rare ±1 quantization-bucket flips
+  (2/4096 measured) from 1-ulp cpu↔mps fp32 differences at bucket midpoints. Covered by
+  `TestOptimizer8bitBlockwiseParity`. Native Metal: [`NEXT_8BIT_OPTIM_PLAN.md`](NEXT_8BIT_OPTIM_PLAN.md).
 - **Lion weight decay**: the `default` optimizer applied coupled decay; fixed upstream (#1992 / #1993).
 - **`int8_double_quant`**: was CUDA-only, so training an 8-bit layer crashed in backward on mps.
   Filling it exposed an upstream weight-gradient bug (#2112); the fix from upstream #2115 is
