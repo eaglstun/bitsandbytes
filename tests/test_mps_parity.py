@@ -271,6 +271,125 @@ class TestNativeMetalPath:
         assert dq_mps.dtype == dtype
         assert torch.equal(dq_mps.cpu(), dq_cpu)
 
+    # ---- dequantize_blockwise.out (formerly a known gap: NotImplementedError on mps) ----
+
+    @staticmethod
+    def _blockwise_inputs(dtype, blocksize, shape=(256, 256)):
+        torch.manual_seed(1337)
+        A = torch.randn(*shape, dtype=dtype)
+        code = F.create_dynamic_map().to(torch.float32)
+        q, absmax = torch.ops.bitsandbytes.quantize_blockwise(A, code, blocksize)
+        dq_cpu = torch.ops.bitsandbytes.dequantize_blockwise(q, absmax, code, blocksize, dtype)
+        return q.to("mps"), absmax.to("mps"), code.to("mps"), dq_cpu
+
+    @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=describe_dtype)
+    @pytest.mark.parametrize("blocksize", BLOCKSIZES)
+    def test_dequantize_blockwise_out_native(self, dtype, blocksize):
+        _require_native()
+        q, absmax, code, dq_cpu = self._blockwise_inputs(dtype, blocksize)
+        out = torch.full(q.shape, float("nan"), dtype=dtype, device="mps")  # unwritten -> NaN -> fails
+        ptr = out.data_ptr()
+
+        ret = torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, blocksize, dtype, out=out)
+
+        assert ret is None
+        assert out.data_ptr() == ptr  # filled in place, not rebound
+        assert torch.equal(out.cpu(), dq_cpu)
+
+    def test_dequantize_blockwise_out_via_functional(self):
+        """The user-facing path: F.dequantize_blockwise(..., out=) returns the caller's buffer."""
+        _require_native()
+        torch.manual_seed(1337)
+        A = torch.randn(1000, 33, device="mps")  # numel not a multiple of the blocksize
+        q, state = F.quantize_blockwise(A, blocksize=256)
+        out = torch.empty_like(A)
+
+        ret = F.dequantize_blockwise(q, state, out=out)
+
+        assert ret is out
+        assert torch.equal(out, F.dequantize_blockwise(q, state))
+
+    @pytest.mark.parametrize("layout", ["offset_view", "transposed"], ids=["out=offset-view", "out=non-contiguous"])
+    def test_dequantize_blockwise_out_into_views(self, layout):
+        """`out` that is not a fresh offset-0 contiguous buffer must still be filled correctly.
+
+        A view's data_ptr() is base+offset, not an MTLBuffer (MPS_STATUS.md §11.4): handing it to
+        the kernel directly would corrupt memory or crash, so these must go through a temporary.
+        The surrounding sentinel region must come out untouched.
+        """
+        _require_native()
+        q, absmax, code, dq_cpu = self._blockwise_inputs(torch.float32, 256, shape=(64, 64))
+        if layout == "offset_view":
+            backing = torch.full((2, 64, 64), -7.0, device="mps")
+            out = backing[1]  # storage_offset != 0
+            assert out.storage_offset() != 0
+        else:
+            backing = torch.full((64, 64), -7.0, device="mps")
+            out = backing.t()
+            assert not out.is_contiguous()
+
+        torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, 256, torch.float32, out=out)
+
+        assert torch.equal(out.cpu(), dq_cpu)
+        if layout == "offset_view":
+            assert torch.all(backing[0] == -7.0)  # the neighbouring region was not written
+
+    @pytest.mark.parametrize("case", ["fp32_fresh", "fp16", "offset_view", "transposed"], ids=lambda c: f"out={c}")
+    def test_dequantize_blockwise_out_pointer_routing(self, monkeypatch, case):
+        """Only a fresh fp32 contiguous offset-0 `out` may be handed to the kernel directly.
+
+        The value tests above cannot tell a direct write from temporary+copy_ (both fill `out`
+        in place), so spy on the native call: the fresh-fp32 case must get out's own pointer
+        (no temporary), and every other layout must get a different, temporary buffer -- a
+        view's data_ptr() reaching the kernel would be corruption or a process crash (§11.4).
+        """
+        _require_native()
+        dtype = torch.float16 if case == "fp16" else torch.float32
+        q, absmax, code, dq_cpu = self._blockwise_inputs(dtype, 256, shape=(64, 64))
+        if case == "offset_view":
+            out = torch.empty(2, 64, 64, device="mps")[1]
+        elif case == "transposed":
+            out = torch.empty(64, 64, device="mps").t()
+        else:
+            out = torch.empty(64, 64, dtype=dtype, device="mps")
+
+        seen = []
+        native = _mps_ops._mps_native
+        real = native.bnb_mps_dequantize_blockwise
+        monkeypatch.setattr(native, "bnb_mps_dequantize_blockwise", lambda *a: (seen.append(a[3]), real(*a))[1])
+
+        torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, 256, dtype, out=out)
+
+        assert len(seen) == 1
+        if case == "fp32_fresh":
+            assert seen[0] == out.data_ptr()
+        else:
+            assert seen[0] != out.data_ptr()
+        assert torch.equal(out.cpu(), dq_cpu)
+
+    def test_dequantize_blockwise_out_without_native(self, monkeypatch):
+        """With the native handle forced off, the .out overload still works (pure-torch)."""
+        if _mps_ops is None:
+            pytest.skip("mps backend ops not importable.")
+        q, absmax, code, dq_cpu = self._blockwise_inputs(torch.float32, 128, shape=(64, 64))
+        monkeypatch.setattr(_mps_ops, "_mps_native", None, raising=False)
+        assert _mps_ops._native_available() is False
+
+        out = torch.empty(64, 64, device="mps")
+        torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, 128, torch.float32, out=out)
+        assert_parity(out, dq_cpu, torch.float32)
+
+    def test_dequantize_blockwise_out_validates(self):
+        """Same contract and messages as the CUDA kernel."""
+        _require_native()
+        q, absmax, code, _ = self._blockwise_inputs(torch.float32, 256, shape=(64, 64))
+        with pytest.raises(ValueError, match=r"out\.dtype"):
+            out = torch.empty(64, 64, dtype=torch.float16, device="mps")
+            torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, 256, torch.float32, out=out)
+        with pytest.raises(ValueError, match=r"out\.shape"):
+            out = torch.empty(64 * 64, device="mps")
+            torch.ops.bitsandbytes.dequantize_blockwise.out(q, absmax, code, 256, torch.float32, out=out)
+
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=describe_dtype)
     @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
     @pytest.mark.parametrize("blocksize", BLOCKSIZES)
@@ -1153,15 +1272,6 @@ class TestKnownGapsOnMps:
     implementation has been registered: move the op into the parity tests above and
     update MPS_STATUS.md.
     """
-
-    def test_dequantize_blockwise_out_missing(self):
-        A = torch.randint(0, 256, (4096,), dtype=torch.uint8, device="mps")
-        code = F.create_dynamic_map().to("mps", torch.float32)
-        absmax = torch.rand(16, device="mps")
-        out = torch.empty(4096, dtype=torch.float32, device="mps")
-
-        with pytest.raises(NotImplementedError):
-            torch.ops.bitsandbytes.dequantize_blockwise.out(A, absmax, code, 256, torch.float32, out)
 
     def test_int8_double_quant_missing(self):
         A = torch.randn(10, 20, dtype=torch.float16, device="mps")
