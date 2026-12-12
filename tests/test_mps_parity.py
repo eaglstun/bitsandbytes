@@ -1401,6 +1401,27 @@ class TestOptimizer8bitBlockwiseParity:
     diverge in ulps as long as it stays inside PARITY_TOLERANCE.
     """
 
+    @pytest.fixture(autouse=True)
+    def _exact_cpu_requantize(self, monkeypatch):
+        """Make the cpu oracle re-quantize its state exactly.
+
+        The cpu kernel re-quantizes the updated state via torch.ops quantize_blockwise. When
+        libbitsandbytes_cpu is loaded, that resolves to the C kernel that snaps to a 65536-point
+        LUT first -- the approximate oracle behind the 26 known quantize_blockwise failures (see
+        MPS_STATUS.md "Testing traps"). It flips a state code by a bucket on some elements, and
+        the param drifts from there. Route just that step through the mps quantize_blockwise,
+        which is exact (bit-exact vs a float64 reference), so the oracle is the same with or
+        without the cpu library. The optimizer arithmetic itself stays the cpu kernel's.
+        """
+        import bitsandbytes.backends.cpu.ops as cpu_ops
+
+        def exact(A_fp32, code, absmax_out, out_uint8, blocksize):
+            q, am = torch.ops.bitsandbytes.quantize_blockwise(A_fp32.to("mps"), code.to("mps"), blocksize)
+            out_uint8.copy_(q.cpu())
+            absmax_out.copy_(am.cpu())
+
+        monkeypatch.setattr(cpu_ops, "_quant_blockwise_fp32_direct", exact)
+
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=describe_dtype)
     @pytest.mark.parametrize(
         "optimizer_name", ["adam", "momentum", "rmsprop", "lion", "adagrad", "ademamix"], ids=id_formatter("opt")
