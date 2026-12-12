@@ -22,7 +22,7 @@ ground-truth parity audit live alongside it (see [Further reading](#further-read
 - **Native fused backward:** `gemm_4bit_backward` (QLoRA's `grad_A`) reuses the same dequant
   scratch with one command buffer, in all three dtypes. With the bf16 GEMM, it makes a
   CogView4-6B QLoRA step 15.3% faster than with both switched off (9.39 s → 7.96 s, n=6).
-  Numbers: `MPS_STATUS.md` §11.
+  Numbers: [notes 04–07](notes/04-gemv-gemm.md).
 - **Not supported on `mps`:** LLM.int8() and the 8-bit optimizers (see the matrix below).
 - **Graceful fallback:** if the native library is not present, the `mps` backend
   transparently uses a pure-PyTorch implementation — nothing hard-crashes.
@@ -52,7 +52,7 @@ python -c "from bitsandbytes.backends.mps import ops; print(ops._native_availabl
 The build is two steps on purpose: `pyproject.toml` sets `wheel.cmake = false`, so the pip
 step only packages what is already built and never re-runs CMake. Skip the CMake step after
 changing a kernel and you are testing a stale library. A wheel built from this checkout
-(`pip wheel . --no-build-isolation`) does include both native artifacts (`MPS_STATUS.md` §9).
+(`pip wheel . --no-build-isolation`) does include both native artifacts ([02-packaging](notes/02-packaging.md)).
 
 Build it in-source (`-S .`, build dir at the repo root) so the compiled
 `bitsandbytes.metallib` lands next to `libbitsandbytes_mps.dylib` in the `bitsandbytes/`
@@ -108,7 +108,7 @@ BNB_MPS_REQUIRE_NATIVE=1 pytest tests/test_mps_parity.py -v
 - **bf16 `gemm_4bit` with bias is not bit-exact against the fallback** — the bias is added
   after the bf16 output is rounded, so ~25% of elements differ by exactly one ulp (double
   rounding). Without bias it measured bit-exact at the CogView4-6B shapes. fp32/fp16 share the same epilogue design
-  (`MPS_STATUS.md` §11.5).
+  ([06-bf16-gemm](notes/06-bf16-gemm.md)).
 - **Large-M `gemm_4bit` is ~parity, not a win** — at M ≳ 2048 the GEMM itself dominates
   and `MPSMatrixMultiplication` ≈ `F.linear`'s own GEMM. The native win is small/medium M
   and gemv.
@@ -116,17 +116,17 @@ BNB_MPS_REQUIRE_NATIVE=1 pytest tests/test_mps_parity.py -v
   Metal command queue, so each call pays a command-buffer round trip plus a
   `torch.mps.synchronize()`. torch exposes no safe handle to its own MPS stream, so this
   is a documented standing cost (measured breakdown and the full investigation:
-  `MPS_STATUS.md` §11.3). It dominates only the smallest calls.
+  [05-sync-and-offsets](notes/05-sync-and-offsets.md)). It dominates only the smallest calls.
 - **Per-call input copy for non-fresh views** — native ops clone any input with
   `storage_offset != 0` (a view's `data_ptr()` is base+offset, not a Metal buffer —
-  verified, see `MPS_STATUS.md` §11.4). Steady-state matmul inputs are offset-0, so this
+  verified, see [05-sync-and-offsets](notes/05-sync-and-offsets.md)). Steady-state matmul inputs are offset-0, so this
   rarely fires.
 - **LLM.int8() and 8-bit optimizers** are not implemented on `mps`.
 
 ## Further reading
 
-- [`PORT_PLAN.md`](./PORT_PLAN.md) — the full phased implementation spec.
-- [`MPS_STATUS.md`](./MPS_STATUS.md) — ground-truth per-op audit, tolerances, and the
-  packaging/verification record.
-- [`NEXT_MATMUL_PLAN.md`](./NEXT_MATMUL_PLAN.md) — the executable spec for the native 4-bit
-  matmul phase (completed in Phases M1–M4; results in `MPS_STATUS.md` §10–§11).
+- [`plans/PORT_PLAN.md`](plans/PORT_PLAN.md) — the full phased implementation spec (completed).
+- [`MPS_STATUS.md`](MPS_STATUS.md) — what is true now: per-op status, tolerances, known gaps,
+  testing traps, and the index of the engineering record in [`notes/`](notes/).
+- [`plans/NEXT_MATMUL_PLAN.md`](plans/NEXT_MATMUL_PLAN.md) — the executable spec for the native 4-bit
+  matmul phase (completed in Phases M1–M4; results in [notes 03–05](notes/03-matmul-spike.md)).

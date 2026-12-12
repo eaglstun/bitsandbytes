@@ -313,7 +313,7 @@ class TestNativeMetalPath:
     def test_dequantize_blockwise_out_into_views(self, layout):
         """`out` that is not a fresh offset-0 contiguous buffer must still be filled correctly.
 
-        A view's data_ptr() is base+offset, not an MTLBuffer (MPS_STATUS.md §11.4): handing it to
+        A view's data_ptr() is base+offset, not an MTLBuffer (notes/05-sync-and-offsets.md): handing it to
         the kernel directly would corrupt memory or crash, so these must go through a temporary.
         The surrounding sentinel region must come out untouched.
         """
@@ -341,7 +341,7 @@ class TestNativeMetalPath:
         The value tests above cannot tell a direct write from temporary+copy_ (both fill `out`
         in place), so spy on the native call: the fresh-fp32 case must get out's own pointer
         (no temporary), and every other layout must get a different, temporary buffer -- a
-        view's data_ptr() reaching the kernel would be corruption or a process crash (§11.4).
+        view's data_ptr() reaching the kernel would be corruption or a process crash (notes/05-sync-and-offsets.md).
         """
         _require_native()
         dtype = torch.float16 if case == "fp16" else torch.float32
@@ -773,7 +773,7 @@ class TestNativeMetalPath:
         """End to end: toggling the native bf16 paths must not change what a Linear4bit computes.
 
         Without bias the whole fwd+bwd is bit-identical between the two arms. With bias only the
-        FORWARD differs, by the one-ulp bias-epilogue double rounding documented in §11.5, and
+        FORWARD differs, by the one-ulp bias-epilogue double rounding documented in notes/06-bf16-gemm.md, and
         the gradient merely inherits it -- pinning that the fused backward adds no deviation of
         its own.
         """
