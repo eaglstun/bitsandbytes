@@ -67,7 +67,7 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see §3 for toleran
 | --------------------------------- | ------------------------------ | ------------------------------------ | -------------------------------------------------- |
 | `quantize_blockwise`              | ✅ **native Metal** (P2)       | hand-written kernel (fallback avail) | codes **bit-exact**, absmax **bit-exact**          |
 | `dequantize_blockwise`            | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | **bit-exact** all dtypes/blocksizes                |
-| `dequantize_blockwise.out`        | ❌ (cuda/xpu only, no default) | **`NotImplementedError`**            | — (gap)                                            |
+| `dequantize_blockwise.out`        | ✅ **native Metal**            | same kernel, writes into `out` (§5)  | **bit-exact** all dtypes/blocksizes                |
 | `quantize_4bit`                   | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | packed nibbles **bit-exact**, absmax **bit-exact** |
 | `dequantize_4bit` (+`.out`)       | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | **bit-exact** all dtypes/blocksizes                |
 | `gemv_4bit` (+`.out`)             | ✅ **native Metal** (M2)       | fused dequant+dot kernel (§11.1)     | within per-dtype tolerances (§3); fallback avail   |
@@ -159,8 +159,17 @@ Verified against the plan's §1 claims, at `777c145`:
 2. **8-bit optimizers are unusable on mps** — `optimizer_update_8bit_blockwise` has no
    mps/default registration and raises `NotImplementedError`.
 3. **`int8_double_quant` is CUDA-only** — raises on mps _and_ on cpu.
-4. **`dequantize_blockwise.out`** raises on mps (only cuda/xpu register the `.out`
-   overload; the non-`.out` variant works via `default`).
+4. **`dequantize_blockwise.out` — gap closed.** It used to raise `NotImplementedError` on mps
+   (only cuda/xpu registered the `.out` overload), so `F.dequantize_blockwise(..., out=buf)`
+   crashed. It now runs the same native kernel as the non-`out` op, with CUDA's dtype/shape
+   checks and messages. The kernel writes **directly into `out`** only when `out` is fp32,
+   contiguous and at storage offset 0; any other `out` (fp16/bf16, a view, a transpose) is
+   filled from an fp32 temporary via `copy_`, because a view's `data_ptr()` is not an
+   `MTLBuffer` and passing it would crash the process (§11.4). That routing is pinned by
+   `test_dequantize_blockwise_out_pointer_routing`, which spies on the native call; a
+   sabotaged build that never writes directly fails it. Without the native library the
+   overload falls back to pure torch. (Upstream PR #2181 adds a pure-torch `default` for this
+   overload; the `mps` registration here takes precedence over it.)
 5. **The Hub-kernel gate is necessary but not sufficient**: macOS 26 alone doesn't
    enable it; the `kernels` package must be installed. A parity report claiming "MPS
    passes" on a macOS-26 machine may still be testing pure-torch fallbacks (as this

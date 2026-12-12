@@ -148,12 +148,23 @@ def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor
 
 
 def _dequantize_blockwise_native(
-    A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int, dtype: torch.dtype
-) -> torch.Tensor:
+    A: torch.Tensor,
+    absmax: torch.Tensor,
+    code: torch.Tensor,
+    blocksize: int,
+    dtype: torch.dtype,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
     """Route dequantize_blockwise through the hand-written Metal kernel.
 
     The kernel computes out[i] = code[A[i]] * absmax[i // blocksize] in fp32; Python casts to
     the requested dtype (matching the reference's trailing .to(dtype)).
+
+    With `out` (the .out overload) the result is written into it and None is returned. The
+    kernel writes straight into `out` only when `out` is itself a valid kernel target -- fp32,
+    contiguous, storage_offset 0 -- since a view's data_ptr() is base+offset, not an MTLBuffer
+    (§11.4). Anything else is filled from an fp32 temporary via copy_, which also applies the
+    same cast as the non-out path.
     """
     A_flat = _ensure_native_buffer(A.reshape(-1))
     if A_flat.dtype != torch.uint8:
@@ -162,19 +173,24 @@ def _dequantize_blockwise_native(
     absmax_f = _ensure_native_buffer(absmax.to(torch.float32))
 
     n = A_flat.numel()
-    out = torch.empty(n, dtype=torch.float32, device=A.device)
+    direct = out is not None and out.dtype == torch.float32 and out.is_contiguous() and out.storage_offset() == 0
+    target = out if direct else torch.empty(n, dtype=torch.float32, device=A.device)
 
     torch.mps.synchronize()
     _mps_native.bnb_mps_dequantize_blockwise(
         code_f.data_ptr(),
         A_flat.data_ptr(),
         absmax_f.data_ptr(),
-        out.data_ptr(),
+        target.data_ptr(),
         n,
         blocksize,
     )
 
-    return out.reshape(A.shape).to(dtype)
+    if out is None:
+        return target.reshape(A.shape).to(dtype)
+    if not direct:
+        out.copy_(target.reshape(A.shape))
+    return None
 
 
 # NOTE: dequantize_blockwise was previously MISSING on the mps backend (fell through to the
@@ -185,6 +201,26 @@ def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int,
     if _native_available():
         return _dequantize_blockwise_native(A, absmax, code, blocksize, dtype)
     return _dequantize_blockwise_compute(A.reshape(-1), absmax, code, blocksize, dtype).reshape(A.shape)
+
+
+@register_kernel("bitsandbytes::dequantize_blockwise.out", "mps")
+def _(
+    A: torch.Tensor,
+    absmax: torch.Tensor,
+    code: torch.Tensor,
+    blocksize: int,
+    dtype: torch.dtype,
+    out: torch.Tensor,
+) -> None:
+    # Same contract and messages as the CUDA kernel.
+    if out.dtype != dtype:
+        raise ValueError(f"Expected out.dtype == {dtype}, got {out.dtype}")
+    if out.shape != A.shape:
+        raise ValueError(f"Expected out.shape == {A.shape}, got {out.shape}")
+    if _native_available():
+        _dequantize_blockwise_native(A, absmax, code, blocksize, dtype, out=out)
+        return
+    out.copy_(_dequantize_blockwise_compute(A.reshape(-1), absmax, code, blocksize, dtype).reshape(A.shape))
 
 
 @_try_torch_compile(dynamic=True)
