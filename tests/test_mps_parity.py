@@ -1334,7 +1334,8 @@ class TestOptimizerParity:
 
 # 8-bit blockwise optimizer state layout constants (fixed by the op contract).
 _OPT8BIT_BLOCKSIZE = 256
-_OPT8BIT_2STATE = ("adam", "ademamix")
+_OPT8BIT_2STATE = ("adam", "lamb", "ademamix")
+_OPT8BIT_NATIVE = ("momentum", "rmsprop", "adagrad", "adam", "lion", "ademamix")
 
 
 def _make_optimizer_8bit_inputs(optimizer_name: str, dtype: torch.dtype, device: str, n: int = 4096):
@@ -1348,7 +1349,7 @@ def _make_optimizer_8bit_inputs(optimizer_name: str, dtype: torch.dtype, device:
     (2, blocks) absmax1.
     """
     torch.manual_seed(1337)
-    blocks = n // _OPT8BIT_BLOCKSIZE
+    blocks = -(n // -_OPT8BIT_BLOCKSIZE)  # ceil: n need not be a multiple of the blocksize
 
     g = torch.randn(n, dtype=dtype)
     p = torch.randn(n, dtype=dtype)
@@ -1388,7 +1389,9 @@ def _dequant_state(codes, absmax, qmap):
     return torch.ops.bitsandbytes.dequantize_blockwise(codes, absmax, qmap, _OPT8BIT_BLOCKSIZE, torch.float32)
 
 
-def _run_optimizer_8bit_blockwise_both_devices(optimizer_name: str, dtype: torch.dtype, steps=(1, 2, 3, 4, 5)):
+def _run_optimizer_8bit_blockwise_both_devices(
+    optimizer_name: str, dtype: torch.dtype, steps=(1, 2, 3, 4, 5), n: int = 4096
+):
     """Run the raw op for several steps on cpu and mps from identical seeded inputs.
 
     Returns {device: (p, dequant_state1, dequant_state2, absmax1, absmax2)}.
@@ -1396,9 +1399,15 @@ def _run_optimizer_8bit_blockwise_both_devices(optimizer_name: str, dtype: torch
     results = {}
     for device in ("cpu", "mps"):
         g, p, state1, state2, qmap1, qmap2, absmax1, absmax2 = _make_optimizer_8bit_inputs(
-            optimizer_name, dtype, device
+            optimizer_name, dtype, device, n=n
         )
         for step in steps:
+            # A fresh gradient each step (seeded, identical on both devices). With one constant
+            # gradient the momentum always shares the gradient's sign, which hides any bug that
+            # uses the gradient where the momentum belongs (e.g. lion's sign(update)).
+            if step > steps[0]:
+                gen = torch.Generator().manual_seed(1000 + step)
+                g.copy_(torch.randn(g.shape, generator=gen).to(dtype))
             torch.ops.bitsandbytes.optimizer_update_8bit_blockwise(
                 optimizer_name,
                 g,
@@ -1522,12 +1531,12 @@ class TestOptimizer8bitBlockwiseParity:
         assert_parity(s1_mps, s1_cpu, torch.float32)
         assert_parity(am1_mps, am1_cpu, torch.float32)
 
-    # ---- Phase O2: fused native Metal kernel (adam + lion) ----
+    # ---- Phases O2-O3: fused native Metal kernel (all six optimizers) ----
 
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=describe_dtype)
-    @pytest.mark.parametrize("optimizer_name", ["adam", "lion"], ids=id_formatter("opt"))
+    @pytest.mark.parametrize("optimizer_name", _OPT8BIT_NATIVE, ids=id_formatter("opt"))
     def test_optimizer_8bit_native_fused(self, optimizer_name, dtype, monkeypatch):
-        """adam/lion route through the fused native Metal kernel (asserted via a spy, not
+        """Every native optimizer routes through the fused Metal kernel (asserted via a spy, not
         assumed -- mirrors test_gemv_4bit_native_fused) and match the cpu oracle within the
         documented per-dtype tolerances. fp32 is the meaningful gate: the fp16/bf16
         tolerances are loose enough to hide update-math bugs, the fp32 ones are not."""
@@ -1558,10 +1567,40 @@ class TestOptimizer8bitBlockwiseParity:
             assert_parity(s2_mps, s2_cpu, dtype)
             assert_parity(am2_mps, am2_cpu, torch.float32)
 
-    @pytest.mark.parametrize("optimizer_name", ["momentum", "rmsprop", "adagrad", "ademamix"], ids=id_formatter("opt"))
+    @pytest.mark.parametrize("optimizer_name", _OPT8BIT_NATIVE, ids=id_formatter("opt"))
+    def test_optimizer_8bit_native_tail_block(self, optimizer_name, monkeypatch):
+        """A final partial block (n = 16 full blocks + 100) takes the kernel's tail path.
+
+        The default n=4096 is an exact multiple of 256, so no other test reaches the tail
+        branch (clamped absmax, direct divide, threads past n idle through the reductions).
+        fp32, so the tight tolerance gates it.
+        """
+        _require_native()
+        if _mps_ops is None:
+            pytest.skip("mps backend ops not importable.")
+        calls = []
+        orig = _mps_ops._optimizer_update_8bit_blockwise_native
+        monkeypatch.setattr(
+            _mps_ops, "_optimizer_update_8bit_blockwise_native", lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+        )
+
+        results = _run_optimizer_8bit_blockwise_both_devices(optimizer_name, torch.float32, n=16 * 256 + 100)
+
+        assert calls, f"{optimizer_name} did not route through the native kernel"
+        p_cpu, s1_cpu, s2_cpu, am1_cpu, am2_cpu = results["cpu"]
+        p_mps, s1_mps, s2_mps, am1_mps, am2_mps = results["mps"]
+        assert_parity(p_mps, p_cpu, torch.float32)
+        assert_parity(s1_mps, s1_cpu, torch.float32)
+        assert_parity(am1_mps, am1_cpu, torch.float32)
+        if s2_cpu is not None:
+            assert_parity(s2_mps, s2_cpu, torch.float32)
+            assert_parity(am2_mps, am2_cpu, torch.float32)
+
+    @pytest.mark.parametrize("optimizer_name", ["lamb", "lars"], ids=id_formatter("opt"))
     def test_optimizer_8bit_unsupported_uses_fallback(self, optimizer_name, monkeypatch):
         """Optimizers without a native path must NOT touch the native kernel; they take the
-        O1 pure-torch default impl and still match the cpu oracle (fallback never regresses)."""
+        O1 pure-torch default impl and still match the cpu oracle (fallback never regresses).
+        lamb/lars need norms computed outside this kernel, so they stay on the fallback."""
         if _mps_ops is None:
             pytest.skip("mps backend ops not importable.")
 

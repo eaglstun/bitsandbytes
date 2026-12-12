@@ -583,40 +583,54 @@ extern "C" void bnb_mps_gemm_4bit_bwd(
 // Scalar parameter block for the fused 8-bit optimizer kernel. Must match the MSL
 // `OptParams` struct field-for-field (all 4-byte members, no padding).
 struct BnbOptParams {
-    uint32_t n;
+    uint64_t n;  // 64-bit: a state tensor may exceed 2^32 elements
     uint32_t optimizer_id;
+    uint32_t first_step;
     float beta1;
     float one_minus_beta1;
     float beta2;
     float one_minus_beta2;
+    float beta3;
+    float one_minus_beta3;
+    float alpha;
     float eps;
+    float correction1;
     float correction2;
     float update_scale;
     float wd_factor;
+    float weight_decay;
     float gnorm_scale;
 };
+static_assert(sizeof(BnbOptParams) == 72, "BnbOptParams layout must match the MSL OptParams");
 
 // optimizer_update_8bit_blockwise (fused dequant-state -> optimizer update -> requant-state):
 // g/p are the grad/param in the activation dtype (dtype_flag: 0 = fp32, 1 = fp16, 2 = bf16),
 // state1/state2 are uint8 codes, qmap1/qmap2 the 256-entry fp32 dynamic maps, absmax1/absmax2
 // the per-block fp32 maxima (read for dequant, overwritten with the post-update maxima).
 // state2/qmap2/absmax2 may be NULL for 1-state optimizers (lion); the state1-side buffers are
-// bound as placeholders and never dereferenced. optimizer_id: 3 = adam, 4 = lion. The float
+// bound as placeholders and never dereferenced. optimizer_id: 0 = momentum, 1 = rmsprop,
+// 2 = adagrad, 3 = adam, 4 = lion, 5 = ademamix (state1 stacked [m1, m2], absmax1 [2, blocks]). The float
 // scalars are precomputed on the Python side in double precision (bias corrections, 1-beta,
 // wd factor) so the kernel sees exactly the fp32 values torch's own kernels see.
 // One threadgroup of 256 threads per state block; ONE command buffer, blocking wait.
 extern "C" void bnb_mps_optimizer_update_8bit_blockwise(
     void* g, void* p, void* state1, void* state2, void* qmap1, void* qmap2, void* absmax1, void* absmax2, int64_t n,
-    int64_t optimizer_id, int64_t dtype_flag, float beta1, float one_minus_beta1, float beta2, float one_minus_beta2,
-    float eps, float correction2, float update_scale, float wd_factor, float gnorm_scale
+    int64_t optimizer_id, int64_t dtype_flag, int64_t first_step, float beta1, float one_minus_beta1, float beta2,
+    float one_minus_beta2, float beta3, float one_minus_beta3, float alpha, float eps, float correction1,
+    float correction2, float update_scale, float wd_factor, float weight_decay, float gnorm_scale
 ) {
     @autoreleasepool {
-        NSString* name = @"optimizer_update_8bit_blockwise_fp32";
-        if (dtype_flag == 1) {
-            name = @"optimizer_update_8bit_blockwise_fp16";
-        } else if (dtype_flag == 2) {
-            name = @"optimizer_update_8bit_blockwise_bf16";
+        // One specialized kernel per (optimizer, dtype): see the OP template note in the .metal.
+        static NSString* const kOptNames[] = {@"momentum", @"rmsprop", @"adagrad", @"adam", @"lion", @"ademamix"};
+        static NSString* const kDtypeNames[] = {@"fp32", @"fp16", @"bf16"};
+        if (optimizer_id < 0 || optimizer_id > 5 || dtype_flag < 0 || dtype_flag > 2) {
+            NSLog(
+                @"bitsandbytes: bad optimizer_id %lld / dtype_flag %lld", (long long)optimizer_id, (long long)dtype_flag
+            );
+            abort();
         }
+        NSString* name = [NSString stringWithFormat:@"optimizer_update_8bit_blockwise_%@_%@", kOptNames[optimizer_id],
+                                                    kDtypeNames[dtype_flag]];
         id<MTLComputePipelineState> pso = get_pipeline(name);
         if (pso.maxTotalThreadsPerThreadgroup < 256) {
             NSLog(
@@ -640,16 +654,22 @@ extern "C" void bnb_mps_optimizer_update_8bit_blockwise(
         [enc setBuffer:(__bridge id<MTLBuffer>)(absmax2 ? absmax2 : absmax1) offset:0 atIndex:7];
 
         BnbOptParams prm;
-        prm.n = (uint32_t)n;
+        prm.n = (uint64_t)n;
         prm.optimizer_id = (uint32_t)optimizer_id;
+        prm.first_step = (uint32_t)first_step;
         prm.beta1 = beta1;
         prm.one_minus_beta1 = one_minus_beta1;
         prm.beta2 = beta2;
         prm.one_minus_beta2 = one_minus_beta2;
+        prm.beta3 = beta3;
+        prm.one_minus_beta3 = one_minus_beta3;
+        prm.alpha = alpha;
         prm.eps = eps;
+        prm.correction1 = correction1;
         prm.correction2 = correction2;
         prm.update_scale = update_scale;
         prm.wd_factor = wd_factor;
+        prm.weight_decay = weight_decay;
         prm.gnorm_scale = gnorm_scale;
         [enc setBytes:&prm length:sizeof(prm) atIndex:8];
 

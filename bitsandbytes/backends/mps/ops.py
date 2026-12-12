@@ -762,7 +762,8 @@ def _(
 
 # Mirrors the cpu/triton optimizer_id mapping (MOMENTUM 0, RMSPROP 1, ADAGRAD 2, ADAM 3,
 # LION 4, ADEMAMIX 5); only the ids listed here have a native kernel path (Phase O3 extends).
-_OPT8BIT_NATIVE_OPTIMIZER_IDS = {"adam": 3, "lion": 4}
+_OPT8BIT_NATIVE_OPTIMIZER_IDS = {"momentum": 0, "rmsprop": 1, "adagrad": 2, "adam": 3, "lion": 4, "ademamix": 5}
+_OPT8BIT_DECOUPLED_WD = ("adam", "lion", "ademamix")
 _OPT8BIT_DTYPE_FLAGS = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
 
 
@@ -774,6 +775,8 @@ def _optimizer_update_8bit_blockwise_native(
     state2: Optional[torch.Tensor],
     beta1: float,
     beta2: float,
+    beta3: float,
+    alpha: float,
     eps: float,
     step: int,
     lr: float,
@@ -784,7 +787,9 @@ def _optimizer_update_8bit_blockwise_native(
     weight_decay: float,
     gnorm_scale: float,
 ) -> None:
-    """Route optimizer_update_8bit_blockwise (adam/lion) through the fused Metal kernel.
+    """Route optimizer_update_8bit_blockwise through the fused Metal kernel.
+
+    Native for momentum, rmsprop, adagrad, adam, lion and ademamix (Phases O2-O3).
 
     One threadgroup per 256-element state block: dequantize state (qmap + absmax), run the
     optimizer update in fp32, reduce the NEW per-block absmax, and requantize the state --
@@ -799,7 +804,7 @@ def _optimizer_update_8bit_blockwise_native(
     is copied back.
     """
     n = p.numel()
-    two_state = state2 is not None
+    two_state = state2 is not None  # adam, ademamix
 
     g_buf = _ensure_native_buffer(g)
     p_buf = _ensure_native_buffer(p)
@@ -812,14 +817,13 @@ def _optimizer_update_8bit_blockwise_native(
         qmap2_buf = _ensure_native_buffer(qmap2.to(torch.float32))
 
     # Host-side (double precision) scalar derivations, matching the oracle's torch scalars.
-    if optimizer_name == "adam":
-        correction1 = 1.0 - beta1**step
-        correction2 = sqrt(1.0 - beta2**step)
-        update_scale = -lr / correction1
-    else:  # lion
-        correction2 = 1.0
-        update_scale = -lr
-    wd_factor = 1.0 - lr * weight_decay if weight_decay > 0.0 else 1.0
+    correction1 = 1.0 - beta1**step
+    correction2 = sqrt(1.0 - beta2**step)
+    # adam folds 1/correction1 into the step; ademamix applies it to m1 only, inside the kernel.
+    update_scale = -lr / correction1 if optimizer_name == "adam" else -lr
+    decoupled = optimizer_name in _OPT8BIT_DECOUPLED_WD
+    wd_factor = 1.0 - lr * weight_decay if (decoupled and weight_decay > 0.0) else 1.0
+    coupled_wd = 0.0 if decoupled else weight_decay
 
     torch.mps.synchronize()
     _mps_native.bnb_mps_optimizer_update_8bit_blockwise(
@@ -834,14 +838,20 @@ def _optimizer_update_8bit_blockwise_native(
         n,
         _OPT8BIT_NATIVE_OPTIMIZER_IDS[optimizer_name],
         _OPT8BIT_DTYPE_FLAGS[g.dtype],
+        1 if step == 1 else 0,
         beta1,
         1.0 - beta1,
         beta2,
         1.0 - beta2,
+        beta3,
+        1.0 - beta3,
+        alpha,
         eps,
+        correction1,
         correction2,
         update_scale,
         wd_factor,
+        coupled_wd,
         gnorm_scale,
     )
 
@@ -886,7 +896,8 @@ def _(
     # regress. State layout is keyed off ABSMAX ndim, not codes ndim: a 2-D param has 2-D
     # codes with 1-D absmax, while stacked (ademamix-style) state has 2-D absmax -- the
     # native path only takes plain 1-D-absmax state.
-    two_state = optimizer_name == "adam"
+    two_state = optimizer_name in ("adam", "ademamix")
+    stacked = optimizer_name == "ademamix"  # state1 = [m1, m2]: codes [2, n], absmax [2, blocks]
     blocks = -(p.numel() // -256)
     if (
         _native_available()
@@ -897,10 +908,9 @@ def _(
         and g.dtype == p.dtype
         and g.numel() == p.numel()
         and state1.dtype == torch.uint8
-        and state1.numel() == p.numel()
-        and absmax1.ndim == 1
+        and state1.numel() == (2 if stacked else 1) * p.numel()
         and absmax1.dtype == torch.float32
-        and absmax1.numel() == blocks
+        and (tuple(absmax1.shape) == (2, blocks) if stacked else (absmax1.ndim == 1 and absmax1.numel() == blocks))
         and qmap1.numel() == 256
         and (
             (state2 is None and qmap2 is None and absmax2 is None)
@@ -926,6 +936,8 @@ def _(
             state2,
             beta1,
             beta2,
+            beta3,
+            alpha,
             eps,
             step,
             lr,
