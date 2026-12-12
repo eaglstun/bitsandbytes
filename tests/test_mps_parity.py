@@ -155,6 +155,18 @@ class TestNativeMetalPath:
     source-build verification run cannot silently pass on the fallback.
     """
 
+    @pytest.fixture(autouse=True)
+    def _force_native_routing(self, monkeypatch):
+        """Keep these tests on the native kernels wherever the routing would pick another path.
+
+        With the Hub kernel installed, quantize_4bit (NF4) and dequantize_4bit route to it first,
+        and small dequantize_blockwise calls route to pure torch (see TestRouting). Without this
+        fixture the native kernels would silently go untested on any machine with `kernels`.
+        """
+        if _mps_ops is not None:
+            monkeypatch.setattr(_mps_ops, "_get_kernel", lambda: None)
+            monkeypatch.setattr(_mps_ops, "_DEQUANTIZE_BLOCKWISE_TORCH_MAX_NUMEL", -1)
+
     def test_native_library_loaded(self):
         _require_native()
         from bitsandbytes.cextension import get_mps_library
@@ -1617,6 +1629,88 @@ class TestOptimizer8bitBlockwiseParity:
         assert_parity(p_mps, p_cpu, torch.float32)
         assert_parity(s1_mps, s1_cpu, torch.float32)
         assert_parity(am1_mps, am1_cpu, torch.float32)
+
+
+class TestRouting:
+    """Which implementation each op picks on mps (spies, not timing).
+
+    Measured basis (docs/apple_silicon/MPS_STATUS.md): when the Hugging Face Hub kernel is
+    available it is bit-exact and faster than native for dequantize_4bit and for quantize_4bit
+    NF4 with an even element count; its FP4 quantize rounds +-0.6667 down to +-0.5, so FP4 never
+    uses it; its gemv is outside the parity tolerances, so gemv stays native. Small
+    dequantize_blockwise calls run in pure torch, which beats the native kernel's per-call sync.
+    """
+
+    @staticmethod
+    def _spy_hub(monkeypatch):
+        if _mps_ops is None or _mps_ops._get_kernel() is None:
+            pytest.skip("Hugging Face Hub kernel not available (needs macOS 26+ and the `kernels` package).")
+        k = _mps_ops._get_kernel()
+        calls = []
+
+        class Spy:
+            def __getattr__(self, name):
+                fn = getattr(k, name)
+                return lambda *a, **kw: (calls.append(name), fn(*a, **kw))[1]
+
+        monkeypatch.setattr(_mps_ops, "_get_kernel", lambda: Spy())
+        return calls
+
+    @pytest.mark.parametrize(
+        "quant_type,n,uses_hub",
+        [("nf4", 4096, True), ("nf4", 4095, False), ("fp4", 4096, False)],
+        ids=["nf4-even", "nf4-odd", "fp4"],
+    )
+    def test_quantize_4bit(self, monkeypatch, quant_type, n, uses_hub):
+        calls = self._spy_hub(monkeypatch)
+        torch.manual_seed(1337)
+        A = torch.randn(n)
+        q_cpu, am_cpu = torch.ops.bitsandbytes.quantize_4bit(A, 64, quant_type, torch.uint8)
+        q_mps, am_mps = torch.ops.bitsandbytes.quantize_4bit(A.to("mps"), 64, quant_type, torch.uint8)
+        assert ("quantize_4bit" in calls) is uses_hub
+        assert_bit_exact(q_mps, q_cpu)
+        assert torch.equal(am_mps.cpu(), am_cpu)
+
+    @pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
+    @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=describe_dtype)
+    def test_dequantize_4bit_uses_hub(self, monkeypatch, quant_type, dtype):
+        calls = self._spy_hub(monkeypatch)
+        torch.manual_seed(1337)
+        q, am = torch.ops.bitsandbytes.quantize_4bit(torch.randn(64, 65), 64, quant_type, torch.uint8)
+        ref = torch.ops.bitsandbytes.dequantize_4bit(q, am, 64, quant_type, [64, 65], dtype)
+        out = torch.ops.bitsandbytes.dequantize_4bit(q.to("mps"), am.to("mps"), 64, quant_type, [64, 65], dtype)
+        assert "dequantize_4bit" in calls
+        assert torch.equal(out.cpu(), ref)
+
+    @pytest.mark.parametrize("n,uses_native", [(1 << 16, False), ((1 << 21) + 256, True)], ids=["small", "large"])
+    def test_dequantize_blockwise_size_routing(self, monkeypatch, n, uses_native):
+        _require_native()
+        calls = []
+        real = _mps_ops._dequantize_blockwise_native
+        monkeypatch.setattr(
+            _mps_ops, "_dequantize_blockwise_native", lambda *a, **kw: (calls.append(1), real(*a, **kw))[1]
+        )
+        code = F.create_dynamic_map().to(torch.float32)
+        A = torch.randint(0, 256, (n,), dtype=torch.uint8)
+        am = torch.rand(-(n // -256))
+        ref = torch.ops.bitsandbytes.dequantize_blockwise(A, am, code, 256, torch.float32)
+        out = torch.ops.bitsandbytes.dequantize_blockwise(
+            A.to("mps"), am.to("mps"), code.to("mps"), 256, torch.float32
+        )
+        assert bool(calls) is uses_native
+        assert torch.equal(out.cpu(), ref)
+
+    def test_gemv_stays_native(self, monkeypatch):
+        calls = self._spy_hub(monkeypatch)
+        _require_native()
+        torch.manual_seed(1337)
+        W = torch.randn(512, 1024, dtype=torch.float16)
+        q, st = F.quantize_4bit(W, blocksize=64, quant_type="nf4", compress_statistics=False)
+        A = torch.randn(1, 1024, dtype=torch.float16)
+        torch.ops.bitsandbytes.gemv_4bit(
+            A.to("mps"), q.to("mps"), [512, 1024], st.absmax.to("mps"), st.code.to("mps"), 64
+        )
+        assert "gemv_4bit" not in calls
 
 
 class TestKnownGapsOnMps:
