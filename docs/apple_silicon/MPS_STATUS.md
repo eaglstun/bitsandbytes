@@ -9,7 +9,7 @@ Re-verify against `bitsandbytes/_ops.py` and `bitsandbytes/backends/mps/ops.py` 
 this after a rebase.
 
 **Current baseline** (2026-12-12; macOS 27.2.1, torch 2.13.0, Apple Silicon; source build,
-`BNB_MPS_REQUIRE_NATIVE=1`): `tests/test_mps_parity.py` **395 passed, 26 failed**. All 26 are
+`BNB_MPS_REQUIRE_NATIVE=1`): `tests/test_mps_parity.py` **407 passed, 26 failed**. All 26 are
 known and expected; see [Testing traps](#testing-traps).
 
 ---
@@ -18,15 +18,30 @@ known and expected; see [Testing traps](#testing-traps).
 
 Three tiers, checked in order by the torch dispatcher:
 
-1. **`mps` registration** (`bitsandbytes/backends/mps/ops.py`). Each op tries, in order:
-   the **native Metal kernel** (when `libbitsandbytes_mps.dylib` + `bitsandbytes.metallib`
-   loaded and passed the load-time buffer-contract check, and the op's shape/dtype guards
-   accept the call); then the **Hugging Face Hub kernel** (`kernels-community/bitsandbytes-mps`,
-   only on macOS ≥ 26 with the `kernels` package installed, and only for the shapes it
-   supports); then a **pure-PyTorch** implementation running on mps tensors.
+1. **`mps` registration** (`bitsandbytes/backends/mps/ops.py`). Each op picks among three
+   implementations in a **measured, per-op order** (table below): the **native Metal kernel**
+   (when `libbitsandbytes_mps.dylib` + `bitsandbytes.metallib` loaded and passed the load-time
+   buffer-contract check, and the op's shape/dtype guards accept the call); the **Hugging Face
+   Hub kernel** (`kernels-community/bitsandbytes-mps`, only on macOS ≥ 26 with the `kernels`
+   package installed, and only for the shapes it supports); and **pure PyTorch** on mps tensors.
 2. **`default` registration** (`bitsandbytes/backends/default/ops.py`): pure PyTorch,
    device-agnostic, running on mps through PyTorch's own MPS kernels.
-3. **Nothing registered**: `NotImplementedError` at call time.
+3. **Nothing registered**: `NotImplementedError` at call time. As of 2026-12-12 no op is in this
+   tier on mps: all 20 `bitsandbytes::` ops have an `mps` or `default` kernel.
+
+**Routing on mps** (measured on macOS 27.2.1 with the Hub kernel installed;
+[10-hub-vs-native](notes/10-hub-vs-native.md)). The rule: prefer the Hub kernel or pure torch over
+native only where it is faster **and** bit-exact against the reference.
+
+| Op | Order | Why |
+| --- | --- | --- |
+| `quantize_4bit` NF4, even element count | Hub → native → torch | Hub bit-exact, 2.6–8.4x faster |
+| `quantize_4bit` NF4 odd count, or FP4 | native → torch (never Hub) | Hub FP4 rounds ±0.6667 to ±0.5; Hub odd-count padding nibble differs |
+| `dequantize_4bit` | Hub → native → torch | Hub bit-exact for NF4 and FP4, 1.6–9.7x faster |
+| `dequantize_blockwise` ≤ 2²¹ elements | torch | beats native even uncompiled; cuts double-quant `Linear4bit` forwards 11–17% |
+| `dequantize_blockwise` > 2²¹, `.out` | native → torch | native wins above the crossover |
+| `gemv_4bit` | native → Hub → torch | Hub ~3x faster at batch 1 but outside the parity tolerances |
+| everything else native | native → (Hub) → torch | unchanged |
 
 ---
 
@@ -37,10 +52,10 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see [Tolerances](#t
 | Op (`bitsandbytes::…`)            | `mps` reg?                     | Path that runs here                  | Parity vs CPU oracle                               |
 | --------------------------------- | ------------------------------ | ------------------------------------ | -------------------------------------------------- |
 | `quantize_blockwise`              | ✅ **native Metal** (P2)       | hand-written kernel (fallback avail) | codes **bit-exact**, absmax **bit-exact**          |
-| `dequantize_blockwise`            | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | **bit-exact** all dtypes/blocksizes                |
+| `dequantize_blockwise`            | ✅ **native Metal** (P3)       | native > 2²¹ elements; pure torch below (see Routing) | **bit-exact** all dtypes/blocksizes                |
 | `dequantize_blockwise.out`        | ✅ **native Metal**            | same kernel, writes into `out` ([08-fixes](notes/08-fixes.md))  | **bit-exact** all dtypes/blocksizes                |
-| `quantize_4bit`                   | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | packed nibbles **bit-exact**, absmax **bit-exact** |
-| `dequantize_4bit` (+`.out`)       | ✅ **native Metal** (P3)       | hand-written kernel (fallback avail) | **bit-exact** all dtypes/blocksizes                |
+| `quantize_4bit`                   | ✅ **native Metal** (P3)       | Hub for NF4/even count; native otherwise (see Routing) | packed nibbles **bit-exact**, absmax **bit-exact** |
+| `dequantize_4bit` (+`.out`)       | ✅ **native Metal** (P3)       | Hub when available; native otherwise (see Routing) | **bit-exact** all dtypes/blocksizes                |
 | `gemv_4bit` (+`.out`)             | ✅ **native Metal** (M2)       | fused dequant+dot kernel ([04-gemv-gemm](notes/04-gemv-gemm.md))     | within per-dtype [tolerances](#tolerances); fallback avail   |
 | `gemm_4bit`                       | ✅ **native Metal** (M3/M5)    | dequant→scratch + MPSMatMul/Graph    | within per-dtype tolerances, **all 3 dtypes**      |
 | `gemm_4bit_backward`              | ✅ **native Metal** (M6)       | fused dequant + matmul ([07](notes/07-fused-backward.md)) | **bit-exact** vs the fallback, all 3 dtypes        |
@@ -98,6 +113,19 @@ documented tolerances above are the contract.
 ## Known gaps and findings
 
 ### Open
+
+- **Batch-1 4-bit inference: the Hub kernel is ~3x faster than native, and native cannot close
+  the gap as built.** Every native call synchronizes torch's queue with the dylib's own (the dylib
+  links no libtorch, so it cannot use torch's MPS stream), and that fixed cost (~0.15 ms) exceeds
+  the Hub GEMV's whole call (~0.11 ms at 4096×4096). The Hub GEMV is not used because it misses the
+  parity tolerances. Native still wins for training (batched GEMM, fused backward, 8-bit
+  optimizers) and on Macs without the Hub kernel. See [10-hub-vs-native](notes/10-hub-vs-native.md).
+- **The per-block quant/dequant kernels were never performance-tuned** (one thread per 256-element
+  block, "correct before fast"). Routing works around it where a bit-exact alternative is faster;
+  `quantize_blockwise` stays native (it wins at ≥ 4M elements).
+- **Upstream bug: the Hub kernel's FP4 `quantize_4bit` is wrong.** It rounds values that belong at
+  ±0.6667 down to ±0.5 (10–16% of codes on randn; mean reconstruction error +23%). Upstream
+  bitsandbytes uses it on macOS 26+ with `kernels` installed; this fork never routes FP4 to it.
 
 - **N-D input to the int8 row-wise quant.** The `default` `int8_vectorwise_quant` (and so
   `int8_double_quant`) handles 2-D input only (upstream #2062). `MatMul8bitLt` flattens to 2-D
@@ -193,6 +221,10 @@ any native kernel, is in [00-phase1-audit](notes/00-phase1-audit.md).
   `bitsandbytes.metallib` (without the metallib the native path silently does not load), plus
   `libbitsandbytes_cpu.dylib`: without it the CPU oracle falls back to exact pure torch and the
   suite reports **0** failures, which proves nothing.
+- **The Hub kernel changes what runs.** With the `kernels` package installed, several ops route to
+  the Hub kernel or pure torch before native (see Routing). `TestNativeMetalPath` forces native with
+  a fixture; any new native test needs the same, or it silently tests something else. Likewise a
+  benchmark's "fallback" arm may be the Hub kernel, not pure torch: check `_get_kernel()`.
 - **Benchmarks on a busy machine can reverse an A/B, not just blur it.** Read a large `clone()`
   control before and after, and alternate arm order. The iOS Simulator rendering on the GPU is
   enough to ruin a run. Example: the retraction in [06-bf16-gemm](notes/06-bf16-gemm.md).
@@ -216,6 +248,7 @@ decided, kept verbatim; numbers in them describe the build at the time.
 | [07-fused-backward](notes/07-fused-backward.md) | Phase M6: `gemm_4bit_backward` |
 | [08-fixes](notes/08-fixes.md) | Resolved findings: Lion, `int8_double_quant`, `dequantize_blockwise.out`, 64-bit counts |
 | [09-8bit-optimizers](notes/09-8bit-optimizers.md) | Phases O1–O3: 8-bit blockwise optimizers, native for six optimizers |
+| [10-hub-vs-native](notes/10-hub-vs-native.md) | Native vs the Hub kernel vs pure torch: measurements, the Hub FP4 bug, the routing change |
 
 Completed specs: [`plans/PORT_PLAN.md`](plans/PORT_PLAN.md) (the overall port) and
 [`plans/NEXT_MATMUL_PLAN.md`](plans/NEXT_MATMUL_PLAN.md) (the 4-bit matmul phases) and
