@@ -183,9 +183,12 @@ Verified against the plan's §1 claims, at `777c145`:
    **Two traps when testing at this size:** PyTorch's own MPSGraph rejects any single dimension
    larger than INT_MAX, so build inputs 2-D and flatten with `.view(-1)`; and NF4 `code[7]` is exactly 0.0,
    so an all-code-7 input compares equal to zero-filled unwritten memory.
-   **Perf A/B is unmeasured:** the interleaved old/new run (16M elements) had a 64 MB `clone()`
-   control swinging 0.6–8.6 ms (iOS Simulator rendering on the GPU) and fully overlapping
-   ranges. Rerun on an idle machine before claiming either way.
+   **Perf: neutral.** 16M elements, nf4/bs64, pre-fix (`0df7bfa`) vs fixed build, 8 alternating
+   rounds of 30 iters on an idle M4 Max, 64 MB `clone()` control 0.27–0.32 ms throughout.
+   Fixed/pre-fix median ratio: `quantize_4bit` 1.03, `dequantize_4bit` 0.98,
+   `quantize_blockwise` 0.99, `dequantize_blockwise` 1.01; every range overlaps the other arm's,
+   and the control itself moved 1.03. A first attempt was discarded: with three iOS Simulators
+   rendering on the GPU the same control swung 0.6–8.6 ms.
 
 ---
 
