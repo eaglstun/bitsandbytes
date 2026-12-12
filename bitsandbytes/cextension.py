@@ -235,6 +235,37 @@ class MpsBNBNativeLibrary(BNBNativeLibrary):
             lib.bnb_mps_gemm_4bit_supports_bf16.restype = ct.c_int
             lib.bnb_mps_gemm_4bit_supports_bf16.argtypes = []
 
+        if hasattr(lib, "bnb_mps_optimizer_update_8bit_blockwise"):
+            lib.bnb_mps_optimizer_update_8bit_blockwise.restype = None
+            lib.bnb_mps_optimizer_update_8bit_blockwise.argtypes = [
+                ct.c_void_p,  # g (grad, activation dtype [n])
+                ct.c_void_p,  # p (param, activation dtype [n]; updated in place)
+                ct.c_void_p,  # state1 (uint8 codes [n], or [2, n] stacked for ademamix; requantized in place)
+                ct.c_void_p,  # state2 (uint8 codes [n]; None for 1-state optimizers)
+                ct.c_void_p,  # qmap1 (float32[256])
+                ct.c_void_p,  # qmap2 (float32[256]; None for 1-state optimizers)
+                ct.c_void_p,  # absmax1 (float32[blocks], or [2, blocks] for ademamix; overwritten)
+                ct.c_void_p,  # absmax2 (float32[blocks]; None for 1-state optimizers)
+                ct.c_int64,  # n
+                ct.c_int64,  # optimizer_id (0 momentum, 1 rmsprop, 2 adagrad, 3 adam, 4 lion, 5 ademamix)
+                ct.c_int64,  # dtype_flag (0=fp32, 1=fp16, 2=bf16)
+                ct.c_int64,  # first_step (momentum: 1 on step 1)
+                ct.c_float,  # beta1
+                ct.c_float,  # 1 - beta1 (host-computed in double)
+                ct.c_float,  # beta2
+                ct.c_float,  # 1 - beta2
+                ct.c_float,  # beta3 (ademamix)
+                ct.c_float,  # 1 - beta3
+                ct.c_float,  # alpha (ademamix)
+                ct.c_float,  # eps
+                ct.c_float,  # correction1 = 1 - beta1^step (ademamix)
+                ct.c_float,  # correction2 = sqrt(1 - beta2^step) (adam/ademamix)
+                ct.c_float,  # update_scale (adam: -lr/(1 - beta1^step); others: -lr)
+                ct.c_float,  # wd_factor = 1 - lr*weight_decay (decoupled; 1.0 when weight_decay == 0)
+                ct.c_float,  # weight_decay (coupled: momentum/rmsprop/adagrad)
+                ct.c_float,  # gnorm_scale
+            ]
+
     def verify_buffer_contract(self) -> None:
         """Verify the undocumented torch contract that an MPS tensor's data_ptr() is its
         id<MTLBuffer>. Raises RuntimeError if a future torch has broken it, so callers can

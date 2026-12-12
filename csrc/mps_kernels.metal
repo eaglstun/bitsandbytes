@@ -315,6 +315,268 @@ BNB_GEMM_BIAS_ADD_KERNEL(gemm_bias_add_fp32, float)
 BNB_GEMM_BIAS_ADD_KERNEL(gemm_bias_add_fp16, half)
 BNB_GEMM_BIAS_ADD_KERNEL(gemm_bias_add_bf16, bfloat)
 
+// ---- Phase O2: fused 8-bit blockwise optimizer update (adam, lion) ----
+// One threadgroup per 256-element state block (blocksize is fixed at 256 by the op
+// contract). Each thread owns one element: it dequantizes the block's optimizer state via
+// qmap + per-block absmax (the dequantize_blockwise math above), applies the optimizer
+// update in fp32 (matching backends/default/ops.py::_optimizer_update_8bit_blockwise_default,
+// the O1 oracle: decoupled weight decay for adam/lion, adam bias corrections precomputed on
+// the host in double and passed as fp32 -- exactly the scalars torch's kernels see), then
+// requantizes the updated state in place: a simd_max + threadgroup reduction produces the
+// NEW per-block absmax, and each value is bucketed into the 256-entry qmap with the same
+// midpoint binary search as quantize_blockwise (including the full-block reciprocal-multiply
+// vs tail-block direct-divide asymmetry). Built -fno-fast-math like everything else, so the
+// fp32 arithmetic tracks the oracle to ulps.
+
+// Must match the host's BnbOptParams field-for-field (csrc/mps_ops.mm). n is 64-bit so a state
+// tensor may exceed 2^32 elements; the rest are 4-byte, 16 of them, so the struct is 72 bytes
+// with no padding on either side.
+struct OptParams {
+    ulong n;
+    uint optimizer_id;      // cpu/triton ids: 0 momentum, 1 rmsprop, 2 adagrad, 3 adam, 4 lion, 5 ademamix
+    uint first_step;        // momentum: 1 on step 1 (state = grad), else 0
+    float beta1;
+    float one_minus_beta1;  // host-computed in double, rounded to fp32 (matches torch scalars)
+    float beta2;
+    float one_minus_beta2;
+    float beta3;            // ademamix
+    float one_minus_beta3;  // ademamix
+    float alpha;            // ademamix
+    float eps;
+    float correction1;    // ademamix: 1 - beta1^step
+    float correction2;    // adam/ademamix: sqrt(1 - beta2^step)
+    float update_scale;   // adam: -lr / (1 - beta1^step); everything else: -lr
+    float wd_factor;      // decoupled (adam/lion/ademamix): 1 - lr*wd, exactly 1.0 when wd == 0
+    float weight_decay;   // coupled (momentum/rmsprop/adagrad): grad += wd * p
+    float gnorm_scale;
+};
+static_assert(sizeof(OptParams) == 72, "OptParams layout must match the host's BnbOptParams");
+
+constexpr constant uint OPT_MOMENTUM = 0u;
+constexpr constant uint OPT_RMSPROP = 1u;
+constexpr constant uint OPT_ADAGRAD = 2u;
+constexpr constant uint OPT_ADAM = 3u;
+constexpr constant uint OPT_LION = 4u;
+constexpr constant uint OPT_ADEMAMIX = 5u;
+
+// Requantize one 256-element state block in place: new per-block absmax via reduction, then
+// bucket each value into the qmap. `scratch` must hold one float per simdgroup. The leading
+// device-scope barrier guarantees every thread's dequant READ of the old absmax/codes has
+// completed before the new values are written (threads in other simdgroups may otherwise
+// still be reading when tid 0 writes), and doubles as the reuse fence for `scratch`.
+static inline void requantize_state_block(
+    float value,
+    bool valid,
+    bool is_tail,
+    device const float* qmap,
+    device uchar* codes,  // already offset to this block's first element
+    device float* absmax_out,
+    uint i,  // element index within the block (== tid)
+    uint block_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_group,
+    uint n_simdgroups,
+    threadgroup float* scratch) {
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    const float sm = simd_max(valid ? fabs(value) : 0.0f);
+    if (simd_lane == 0) {
+        scratch[simd_group] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float amax = 0.0f;
+    for (uint i = 0; i < n_simdgroups; ++i) {
+        amax = fmax(amax, scratch[i]);
+    }
+
+    // Same full/tail asymmetry as quantize_blockwise (see the header comment at the top).
+    const float stored = is_tail ? fmax(amax, 1e-38f) : amax;
+    if (tid == 0) {
+        absmax_out[block_id] = stored;
+    }
+    if (!valid) {
+        return;
+    }
+
+    const float inv = 1.0f / fmax(amax, 1e-38f);
+    const float scaled = clamp(is_tail ? (value / stored) : (value * inv), -1.0f, 1.0f);
+    uint lo = 0;
+    uint hi = 255;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1;
+        const float bound = (qmap[mid] + qmap[mid + 1]) * 0.5f;
+        if (bound < scaled) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    codes[i] = (uchar)lo;
+}
+
+// OP is a template parameter, not a runtime switch: each (optimizer, dtype) pair gets its own
+// specialized kernel containing only its own update. A single kernel with all six paths made the
+// compiler budget registers for the largest (ademamix's three states) and cost adam ~18% and lion
+// ~26% versus their Phase-O2 kernels (measured A/B, flat clone() control).
+template <typename T, uint OP>
+static inline void optimizer_update_8bit_blockwise_body(
+    device const T* g,
+    device T* p,
+    device uchar* state1,
+    device uchar* state2,
+    device const float* qmap1,
+    device const float* qmap2,
+    device float* absmax1,
+    device float* absmax2,
+    constant OptParams& prm,
+    uint block_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_group,
+    uint n_simdgroups,
+    threadgroup float* scratch) {
+    // The block's base offset is 64-bit (a state tensor may exceed 2^32 elements); everything
+    // per-element indexes block-local in 32 bits off pointers offset once here. Apple GPUs have
+    // no native 64-bit integer ALU, so a ulong per-element index costs every load and store
+    // (measured: adam ~18%, lion ~24% slower) -- the same lesson as the per-block quant kernels.
+    // The dispatcher launches ceil(n/256) blocks, so start < n always holds.
+    const ulong start = (ulong)block_id * 256ul;
+    const uint len = (uint)min(256ul, prm.n - start);
+    const bool valid = tid < len;
+    const bool is_tail = len < 256u;
+    constexpr uint op = OP;  // compile-time: dead branches are removed, barriers stay uniform
+    constexpr bool has_state2 = op == OPT_ADAM || op == OPT_ADEMAMIX;
+    constexpr bool is_ademamix = op == OPT_ADEMAMIX;
+    // ademamix stacks state1 as [m1, m2]: codes [2, n], absmax [2, blocks].
+    const ulong blocks = (prm.n + 255ul) / 256ul;
+    device const T* gb = g + start;
+    device T* pb = p + start;
+    device uchar* c1 = state1 + start;
+    device uchar* c1b = is_ademamix ? state1 + prm.n + start : c1;  // ademamix m2; in-bounds otherwise
+    device uchar* c2 = state2 + start;
+
+    // Dequantize state + load grad/param in fp32 (grad = g * gnorm_scale, like the oracle).
+    float grad = 0.0f;
+    float pv = 0.0f;
+    float s1 = 0.0f;
+    float s1b = 0.0f;  // ademamix m2
+    float s2 = 0.0f;
+    if (valid) {
+        grad = (float)gb[tid] * prm.gnorm_scale;
+        pv = (float)pb[tid];
+        s1 = qmap1[c1[tid]] * absmax1[block_id];
+        if (is_ademamix) {
+            s1b = qmap1[c1b[tid]] * absmax1[blocks + block_id];
+        }
+        if (has_state2) {
+            s2 = qmap2[c2[tid]] * absmax2[block_id];
+        }
+    }
+
+    // Each branch follows the operation order of backends/cpu/ops.py (the parity oracle).
+    if constexpr (op == OPT_ADAM) {
+        // m = m*beta1 + (1-beta1)*grad; v = v*beta2 + (1-beta2)*grad^2
+        s1 = s1 * prm.beta1 + prm.one_minus_beta1 * grad;
+        s2 = s2 * prm.beta2 + prm.one_minus_beta2 * (grad * grad);
+        // p = p*(1 - lr*wd) - lr/correction1 * m / (sqrt(v)/correction2 + eps)
+        const float denom = sqrt(s2) / prm.correction2 + prm.eps;
+        pv = pv * prm.wd_factor;
+        pv = pv + prm.update_scale * (s1 / denom);
+    } else if constexpr (op == OPT_LION) {
+        // p = p*(1 - lr*wd) - lr * sign(m*beta1 + (1-beta1)*grad); m = m*beta2 + (1-beta2)*grad
+        pv = pv * prm.wd_factor;
+        const float u = s1 * prm.beta1 + prm.one_minus_beta1 * grad;
+        pv = pv + prm.update_scale * sign(u);
+        s1 = s1 * prm.beta2 + prm.one_minus_beta2 * grad;
+    } else if constexpr (op == OPT_ADEMAMIX) {
+        // m1 = m1*beta1 + (1-beta1)*g; m2 = m2*beta3 + (1-beta3)*g; nu = nu*beta2 + (1-beta2)*g^2
+        s1 = s1 * prm.beta1 + prm.one_minus_beta1 * grad;
+        s1b = s1b * prm.beta3 + prm.one_minus_beta3 * grad;
+        s2 = s2 * prm.beta2 + prm.one_minus_beta2 * (grad * grad);
+        // p = p*(1 - lr*wd) - lr * (m1/c1 + alpha*m2) / (sqrt(nu)/c2 + eps)
+        const float update = (s1 / prm.correction1 + prm.alpha * s1b) / (sqrt(s2) / prm.correction2 + prm.eps);
+        pv = pv * prm.wd_factor;
+        pv = pv + prm.update_scale * update;
+    } else {
+        // Coupled weight decay for momentum / rmsprop / adagrad: grad += wd * p.
+        grad = grad + prm.weight_decay * pv;
+        if constexpr (op == OPT_MOMENTUM) {
+            // step 1: m = grad; else m = m*beta1 + grad. p = p - lr*m
+            s1 = prm.first_step ? grad : s1 * prm.beta1 + grad;
+            pv = pv + prm.update_scale * s1;
+        } else if constexpr (op == OPT_RMSPROP) {
+            // s = s*beta1 + (1-beta1)*grad^2; p = p - lr * grad / (sqrt(s) + eps)
+            s1 = s1 * prm.beta1 + prm.one_minus_beta1 * (grad * grad);
+            pv = pv + prm.update_scale * (grad / (sqrt(s1) + prm.eps));
+        } else if constexpr (op == OPT_ADAGRAD) {
+            // s = s + grad^2; p = p - lr * grad / (sqrt(s) + eps)
+            s1 = s1 + grad * grad;
+            pv = pv + prm.update_scale * (grad / (sqrt(s1) + prm.eps));
+        }
+    }
+
+    if (valid) {
+        pb[tid] = (T)pv;
+    }
+
+    requantize_state_block(
+        s1, valid, is_tail, qmap1, c1, absmax1, tid, block_id, tid, simd_lane, simd_group, n_simdgroups, scratch
+    );
+    if constexpr (is_ademamix) {
+        requantize_state_block(
+            s1b, valid, is_tail, qmap1, c1b, absmax1 + blocks, tid, block_id, tid, simd_lane, simd_group,
+            n_simdgroups, scratch
+        );
+    }
+    if constexpr (has_state2) {
+        requantize_state_block(
+            s2, valid, is_tail, qmap2, c2, absmax2, tid, block_id, tid, simd_lane, simd_group, n_simdgroups,
+            scratch
+        );
+    }
+}
+
+// For 1-state optimizers (momentum/rmsprop/adagrad/lion) the dispatcher binds the state1/qmap1/
+// absmax1 buffers to the state2 slots as placeholders; they are never dereferenced (has_state2 is
+// false).
+#define BNB_OPTIMIZER_UPDATE_8BIT_KERNEL(NAME, T, OP)                                                                     \
+    kernel void NAME(                                                                                                \
+        device const T* g [[buffer(0)]],                                                                             \
+        device T* p [[buffer(1)]],                                                                                   \
+        device uchar* state1 [[buffer(2)]],                                                                          \
+        device uchar* state2 [[buffer(3)]],                                                                          \
+        device const float* qmap1 [[buffer(4)]],  /* 256-entry signed dynamic map */                                 \
+        device const float* qmap2 [[buffer(5)]],  /* 256-entry unsigned dynamic map */                               \
+        device float* absmax1 [[buffer(6)]],                                                                         \
+        device float* absmax2 [[buffer(7)]],                                                                         \
+        constant OptParams& prm [[buffer(8)]],                                                                       \
+        uint block_id [[threadgroup_position_in_grid]],                                                              \
+        uint tid [[thread_position_in_threadgroup]],                                                                 \
+        uint simd_lane [[thread_index_in_simdgroup]],                                                                \
+        uint simd_group [[simdgroup_index_in_threadgroup]],                                                          \
+        uint n_simdgroups [[simdgroups_per_threadgroup]]) {                                                          \
+        threadgroup float scratch[32];                                                                               \
+        optimizer_update_8bit_blockwise_body<T, OP>(                                                                     \
+            g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, prm, block_id, tid, simd_lane, simd_group,          \
+            n_simdgroups, scratch                                                                                    \
+        );                                                                                                           \
+    }
+
+// One specialized kernel per (optimizer, dtype); the host picks by name.
+#define BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(OPNAME, OP)                                                                 \
+    BNB_OPTIMIZER_UPDATE_8BIT_KERNEL(optimizer_update_8bit_blockwise_##OPNAME##_fp32, float, OP)                      \
+    BNB_OPTIMIZER_UPDATE_8BIT_KERNEL(optimizer_update_8bit_blockwise_##OPNAME##_fp16, half, OP)                       \
+    BNB_OPTIMIZER_UPDATE_8BIT_KERNEL(optimizer_update_8bit_blockwise_##OPNAME##_bf16, bfloat, OP)
+
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(momentum, OPT_MOMENTUM)
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(rmsprop, OPT_RMSPROP)
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(adagrad, OPT_ADAGRAD)
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(adam, OPT_ADAM)
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(lion, OPT_LION)
+BNB_OPTIMIZER_UPDATE_8BIT_KERNELS(ademamix, OPT_ADEMAMIX)
+
 // ---- 4-bit blockwise quantize (NF4/FP4): A (float32) -> packed out + absmax ----
 // `bounds` are the 15 midpoints of the SORTED 16-entry code; `order` maps the searchsorted
 // index back to the stored 4-bit index (identity for NF4, the argsort remap for FP4).

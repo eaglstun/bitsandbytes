@@ -312,11 +312,6 @@ def test_lion8bit_blockwise_weight_decay(dim1, dim2, gtype, device):
     budgets sit well above the correct path's 8-bit quantization noise and far below the
     error the coupled-decay bug produces (measured ~1.3e-3 in fp32, ~1.5e-3 in fp16).
     """
-    if device == "mps":
-        # The 8-bit blockwise optimizer op is not implemented for MPS (the existing
-        # test_optimizer8bit hits the same gap); there is nothing to exercise here.
-        pytest.skip("optimizer_update_8bit_blockwise is not implemented for the MPS device")
-
     weight_decay = 0.1
     err_budget = 1e-4 if gtype == torch.float32 else 4e-4
 
@@ -386,9 +381,6 @@ def test_optimizer8bit_weight_decay(dim1, dim2, optim_name, device):
     # State quantization error hides the difference over many steps, so check a single
     # step from a fresh optimizer, where the state is exact and the update has a closed
     # form: -lr * g / (|g| + eps), scaled by (1 + alpha * (1 - beta3)) for AdEMAMix.
-    if device == "mps":
-        pytest.skip("8-bit optimizers are not implemented for MPS")
-
     lr, weight_decay, eps = 0.1, 0.1, 1e-8
 
     p0 = torch.randn(dim1, dim2, device=device) * 0.1
