@@ -41,20 +41,23 @@ kernel void quantize_blockwise(
     device const float* A [[buffer(1)]],
     device uchar* out [[buffer(2)]],
     device float* absmax [[buffer(3)]],
-    constant uint& n [[buffer(4)]],
+    constant ulong& n [[buffer(4)]],
     constant uint& blocksize [[buffer(5)]],
     uint block_id [[thread_position_in_grid]]
 ) {
-    const uint start = block_id * blocksize;
+    // 64-bit base offset so n may exceed 2^32; per-element loops below stay block-local uint.
+    const ulong start = (ulong)block_id * (ulong)blocksize;
     if (start >= n) {
         return;
     }
-    const uint end = min(start + blocksize, n);
-    const bool is_tail = (end - start) < blocksize;
+    const uint len = (uint)min((ulong)blocksize, n - start);
+    const bool is_tail = len < blocksize;
+    device const float* Ab = A + start;
+    device uchar* outb = out + start;
 
     float amax = 0.0f;
-    for (uint i = start; i < end; ++i) {
-        amax = fmax(amax, fabs(A[i]));
+    for (uint i = 0; i < len; ++i) {
+        amax = fmax(amax, fabs(Ab[i]));
     }
 
     // Tail block stores clamped absmax and divides; full block stores raw and reciprocal-multiplies.
@@ -62,8 +65,8 @@ kernel void quantize_blockwise(
     absmax[block_id] = stored;
     const float inv = 1.0f / fmax(amax, 1e-38f);
 
-    for (uint i = start; i < end; ++i) {
-        const float scaled = clamp(is_tail ? (A[i] / stored) : (A[i] * inv), -1.0f, 1.0f);
+    for (uint i = 0; i < len; ++i) {
+        const float scaled = clamp(is_tail ? (Ab[i] / stored) : (Ab[i] * inv), -1.0f, 1.0f);
         // 255 midpoint bounds of the 256-entry code table, computed on the fly.
         uint lo = 0;
         uint hi = 255;
@@ -76,7 +79,7 @@ kernel void quantize_blockwise(
                 hi = mid;
             }
         }
-        out[i] = (uchar)lo;
+        outb[i] = (uchar)lo;
     }
 }
 
@@ -88,18 +91,21 @@ kernel void dequantize_blockwise(
     device const uchar* A [[buffer(1)]],
     device const float* absmax [[buffer(2)]],
     device float* out [[buffer(3)]],
-    constant uint& n [[buffer(4)]],
+    constant ulong& n [[buffer(4)]],
     constant uint& blocksize [[buffer(5)]],
     uint block_id [[thread_position_in_grid]]
 ) {
-    const uint start = block_id * blocksize;
+    // 64-bit base offset so n may exceed 2^32; per-element loops below stay block-local uint.
+    const ulong start = (ulong)block_id * (ulong)blocksize;
     if (start >= n) {
         return;
     }
-    const uint end = min(start + blocksize, n);
+    const uint len = (uint)min((ulong)blocksize, n - start);
     const float am = absmax[block_id];
-    for (uint i = start; i < end; ++i) {
-        out[i] = code[A[i]] * am;
+    device const uchar* Ab = A + start;
+    device float* outb = out + start;
+    for (uint i = 0; i < len; ++i) {
+        outb[i] = code[Ab[i]] * am;
     }
 }
 
@@ -111,20 +117,27 @@ kernel void dequantize_4bit(
     device const uchar* A [[buffer(1)]],     // packed nibbles, ceil(n/2) bytes
     device const float* absmax [[buffer(2)]],
     device float* out [[buffer(3)]],
-    constant uint& n [[buffer(4)]],
+    constant ulong& n [[buffer(4)]],
     constant uint& blocksize [[buffer(5)]],
     uint block_id [[thread_position_in_grid]]
 ) {
-    const uint start = block_id * blocksize;
+    // 64-bit base offset so n may exceed 2^32; per-element loops below stay block-local uint.
+    const ulong start = (ulong)block_id * (ulong)blocksize;
     if (start >= n) {
         return;
     }
-    const uint end = min(start + blocksize, n);
+    const uint len = (uint)min((ulong)blocksize, n - start);
     const float am = absmax[block_id];
-    for (uint j = start; j < end; ++j) {
-        const uint byte = j >> 1;
-        const uchar nib = ((j & 1u) == 0u) ? (A[byte] >> 4) : (A[byte] & 0x0Fu);
-        out[j] = code[nib] * am;
+    // Shift by start's parity so nibble selection follows the GLOBAL index even when
+    // blocksize (and so start) is odd: element start+j lives in byte (start+j)/2.
+    const uint par = (uint)(start & 1ul);
+    device const uchar* Ab = A + (start >> 1);
+    device float* outb = out + start;
+    for (uint j = 0; j < len; ++j) {
+        const uint g = j + par;
+        const uchar byte = Ab[g >> 1];
+        const uchar nib = ((g & 1u) == 0u) ? (byte >> 4) : (byte & 0x0Fu);
+        outb[j] = code[nib] * am;
     }
 }
 
@@ -314,39 +327,40 @@ kernel void quantize_4bit(
     device const float* A [[buffer(2)]],
     device uchar* out [[buffer(3)]],
     device float* absmax [[buffer(4)]],
-    constant uint& n [[buffer(5)]],
+    constant ulong& n [[buffer(5)]],
     constant uint& blocksize [[buffer(6)]],
     uint block_id [[thread_position_in_grid]]
 ) {
-    const uint start = block_id * blocksize;
+    // 64-bit base offset so n may exceed 2^32; per-element loops below stay block-local uint.
+    const ulong start = (ulong)block_id * (ulong)blocksize;
     if (start >= n) {
         return;
     }
-    const uint end = min(start + blocksize, n);
-    const bool is_tail = (end - start) < blocksize;
+    const uint len = (uint)min((ulong)blocksize, n - start);
+    const bool is_tail = len < blocksize;
+    device const float* Ab = A + start;
 
     float amax = 0.0f;
-    for (uint i = start; i < end; ++i) {
-        amax = fmax(amax, fabs(A[i]));
+    for (uint i = 0; i < len; ++i) {
+        amax = fmax(amax, fabs(Ab[i]));
     }
     const float stored = is_tail ? fmax(amax, 1e-38f) : amax;
     absmax[block_id] = stored;
     const float inv = 1.0f / fmax(amax, 1e-38f);
 
-    const uint len = end - start;
     const uint nbytes = (len + 1u) >> 1;
-    const uint byte_base = start >> 1;
+    device uchar* outb = out + (start >> 1);
     for (uint k = 0; k < nbytes; ++k) {
-        const uint hi_idx = start + 2u * k;
+        const uint hi_idx = 2u * k;
         const uint lo_idx = hi_idx + 1u;
 
-        const float hs = clamp(is_tail ? (A[hi_idx] / stored) : (A[hi_idx] * inv), -1.0f, 1.0f);
+        const float hs = clamp(is_tail ? (Ab[hi_idx] / stored) : (Ab[hi_idx] * inv), -1.0f, 1.0f);
         const uchar hi = order[searchsorted_left(hs, bounds, 15)];
 
         // For an odd-length tail block the final low nibble is padding: the reference pads
         // `scaled` with 0.0 and quantizes THAT (not a literal 0), so match it.
-        const float ls = (lo_idx < end) ? clamp(is_tail ? (A[lo_idx] / stored) : (A[lo_idx] * inv), -1.0f, 1.0f) : 0.0f;
+        const float ls = (lo_idx < len) ? clamp(is_tail ? (Ab[lo_idx] / stored) : (Ab[lo_idx] * inv), -1.0f, 1.0f) : 0.0f;
         const uchar lo = order[searchsorted_left(ls, bounds, 15)];
-        out[byte_base + k] = (uchar)((hi << 4) | lo);
+        outb[k] = (uchar)((hi << 4) | lo);
     }
 }

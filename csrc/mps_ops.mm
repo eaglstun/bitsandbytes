@@ -177,9 +177,9 @@ extern "C" void bnb_mps_quantize_blockwise(void* code, void* A, void* out, void*
         [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)absmax offset:0 atIndex:3];
 
-        uint32_t n32 = (uint32_t)n;
+        uint64_t n64 = (uint64_t)n;  // kernels take n as ulong: tensors may exceed 2^32 elements
         uint32_t bs32 = (uint32_t)blocksize;
-        [enc setBytes:&n32 length:sizeof(n32) atIndex:4];
+        [enc setBytes:&n64 length:sizeof(n64) atIndex:4];
         [enc setBytes:&bs32 length:sizeof(bs32) atIndex:5];
 
         dispatch_per_block(enc, pso, (n + blocksize - 1) / blocksize);
@@ -204,9 +204,9 @@ extern "C" void
         [enc setBuffer:(__bridge id<MTLBuffer>)absmax offset:0 atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
 
-        uint32_t n32 = (uint32_t)n;
+        uint64_t n64 = (uint64_t)n;  // kernels take n as ulong: tensors may exceed 2^32 elements
         uint32_t bs32 = (uint32_t)blocksize;
-        [enc setBytes:&n32 length:sizeof(n32) atIndex:4];
+        [enc setBytes:&n64 length:sizeof(n64) atIndex:4];
         [enc setBytes:&bs32 length:sizeof(bs32) atIndex:5];
 
         dispatch_per_block(enc, pso, (n + blocksize - 1) / blocksize);
@@ -230,9 +230,9 @@ extern "C" void bnb_mps_dequantize_4bit(void* code, void* A, void* absmax, void*
         [enc setBuffer:(__bridge id<MTLBuffer>)absmax offset:0 atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
 
-        uint32_t n32 = (uint32_t)n;
+        uint64_t n64 = (uint64_t)n;  // kernels take n as ulong: tensors may exceed 2^32 elements
         uint32_t bs32 = (uint32_t)blocksize;
-        [enc setBytes:&n32 length:sizeof(n32) atIndex:4];
+        [enc setBytes:&n64 length:sizeof(n64) atIndex:4];
         [enc setBytes:&bs32 length:sizeof(bs32) atIndex:5];
 
         dispatch_per_block(enc, pso, (n + blocksize - 1) / blocksize);
@@ -596,9 +596,9 @@ extern "C" void
         [enc setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:3];
         [enc setBuffer:(__bridge id<MTLBuffer>)absmax offset:0 atIndex:4];
 
-        uint32_t n32 = (uint32_t)n;
+        uint64_t n64 = (uint64_t)n;  // kernels take n as ulong: tensors may exceed 2^32 elements
         uint32_t bs32 = (uint32_t)blocksize;
-        [enc setBytes:&n32 length:sizeof(n32) atIndex:5];
+        [enc setBytes:&n64 length:sizeof(n64) atIndex:5];
         [enc setBytes:&bs32 length:sizeof(bs32) atIndex:6];
 
         dispatch_per_block(enc, pso, (n + blocksize - 1) / blocksize);
