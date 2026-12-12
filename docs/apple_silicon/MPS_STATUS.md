@@ -166,6 +166,26 @@ Verified against the plan's §1 claims, at `777c145`:
    passes" on a macOS-26 machine may still be testing pure-torch fallbacks (as this
    baseline does). §7 risk from the plan: confirmed, resolved by checking
    `bitsandbytes.backends.mps.ops._kernel` at runtime.
+6. **The four per-block kernels were 32-bit past 2^32 elements — fixed.** `quantize_blockwise`,
+   `dequantize_blockwise`, `quantize_4bit` and `dequantize_4bit` took `int64_t n` at the C
+   boundary, then passed `(uint32_t)n` to the kernel, which also computed
+   `uint start = block_id * blocksize`. Past 2^32 elements that silently produced garbage (no
+   error): at n = 2^32 + 256 the kernel saw n = 256, every later block returned early, and the
+   last blocks' wrapped `start` overwrote elements 0–255 with the wrong scale. Measured on the
+   old build at that size: essentially every output wrong in all four ops. Now `n` is passed
+   as `ulong` and each block's base offset is 64-bit; the per-element loops stay block-local
+   `uint` (a block never exceeds `blocksize`), so the inner loops pay no emulated 64-bit math.
+   `dequantize_4bit` shifts by `start`'s parity so odd blocksizes still pick the right nibble.
+   Verified: all four ops exact at n = 2^32 + 256 (periodic codes × a `2^(block % 7)` scale, so
+   a wrapped index lands on a wrong scale; output pre-filled with NaN so a skipped element
+   can't pass). The 2^31–2^32 range was already correct (unsigned). The fused gemv, chunked
+   dequant and bias-add kernels were always 64-bit (`ulong` flat index) and unaffected.
+   **Two traps when testing at this size:** PyTorch's own MPSGraph rejects any single dimension
+   larger than INT_MAX, so build inputs 2-D and flatten with `.view(-1)`; and NF4 `code[7]` is exactly 0.0,
+   so an all-code-7 input compares equal to zero-filled unwritten memory.
+   **Perf A/B is unmeasured:** the interleaved old/new run (16M elements) had a 64 MB `clone()`
+   control swinging 0.6–8.6 ms (iOS Simulator rendering on the GPU) and fully overlapping
+   ranges. Rerun on an idle machine before claiming either way.
 
 ---
 
