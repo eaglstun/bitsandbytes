@@ -22,6 +22,7 @@ from ..default.ops import (
     _dequantize_4bit_compute,
     _dequantize_blockwise_compute,
     _get_4bit_quantize_bounds,
+    _packed_as_storage,
     _try_torch_compile,
 )
 from ..utils import _get_4bit_code
@@ -221,10 +222,7 @@ def _quantize_4bit_fallback(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     bounds, order = _get_4bit_quantize_bounds(quant_type, A.device)
     packed, absmax = _quantize_4bit_compute(A.reshape(-1).float(), blocksize, bounds, order, quant_type == "nf4")
-    packed = packed.unsqueeze(1)
-    if quant_storage != torch.uint8:
-        packed = packed.squeeze().view(quant_storage).unsqueeze(1)
-    return packed, absmax
+    return _packed_as_storage(packed, quant_storage), absmax
 
 
 def _quantize_4bit_native(
@@ -258,10 +256,7 @@ def _quantize_4bit_native(
         blocksize,
     )
 
-    packed = out.unsqueeze(1)
-    if quant_storage != torch.uint8:
-        packed = packed.squeeze().view(quant_storage).unsqueeze(1)
-    return packed, absmax
+    return _packed_as_storage(out, quant_storage), absmax
 
 
 @register_kernel("bitsandbytes::quantize_4bit", "mps")
@@ -273,10 +268,10 @@ def _(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if _native_available():
         return _quantize_4bit_native(A, blocksize, quant_type, quant_storage)
-    if blocksize in (64, 128, 256, 512) and (k := _get_kernel()) is not None:
+    # The Hub kernel takes the element count as a 32-bit int.
+    if blocksize in (64, 128, 256, 512) and A.numel() < 2**31 and (k := _get_kernel()) is not None:
         packed, absmax = k.quantize_4bit(A.contiguous(), blocksize, _QUANT_MAP[quant_type])
-        packed = packed.view(quant_storage).unsqueeze(1)
-        return packed, absmax
+        return _packed_as_storage(packed, quant_storage), absmax
     return _quantize_4bit_fallback(A, blocksize, quant_type, quant_storage)
 
 
@@ -329,9 +324,9 @@ def _dequantize_4bit_impl(
     if _native_available():
         return _dequantize_4bit_native(A, absmax, blocksize, quant_type, shape, dtype)
 
-    # Use HF Hub kernel when supported.
-    if blocksize in (64, 128, 256, 512) and (k := _get_kernel()) is not None:
-        numel = prod(shape)
+    # Use HF Hub kernel when supported. It takes the element count as a 32-bit int.
+    numel = prod(shape)
+    if blocksize in (64, 128, 256, 512) and numel < 2**31 and (k := _get_kernel()) is not None:
         out = k.dequantize_4bit(A, absmax, blocksize, _QUANT_MAP[quant_type], numel, dtype)
         return out.reshape(shape)
 
@@ -438,7 +433,14 @@ def _gemv_4bit_impl(
     ):
         return _gemv_4bit_native(A, B, shapeB, absmax, code, blocksize)
 
-    if blocksize in (64, 128, 256) and (k := _get_kernel()) is not None:
+    # The Hub GEMV kernel indexes absmax per row, so blocks must not straddle rows,
+    # and uses 32-bit offsets into the packed weight.
+    if (
+        blocksize in (64, 128, 256)
+        and shapeB[1] % blocksize == 0
+        and shapeB[0] * shapeB[1] < 2**32
+        and (k := _get_kernel()) is not None
+    ):
         if B.dtype != torch.uint8:
             B = B.view(torch.uint8)
 
@@ -688,10 +690,7 @@ def _(
     if (
         _native_available()
         and hasattr(_mps_native._lib, "bnb_mps_gemm_4bit")  # stale dylibs predate the native gemm
-        and (
-            A.dtype in (torch.float32, torch.float16)
-            or (A.dtype == torch.bfloat16 and _bf16_gemm_enabled())
-        )
+        and (A.dtype in (torch.float32, torch.float16) or (A.dtype == torch.bfloat16 and _bf16_gemm_enabled()))
         and len(shapeB) == 2
         and shapeB[-1] == K
         and K % 32 == 0
@@ -703,7 +702,13 @@ def _(
         return _gemm_4bit_native(A, B, shapeB, absmax, blocksize, quant_type, bias)
 
     # Use HF Hub kernel when supported for GEMV.
-    if M == 1 and blocksize in (64, 128, 256) and (k := _get_kernel()) is not None:
+    if (
+        M == 1
+        and blocksize in (64, 128, 256)
+        and K % blocksize == 0
+        and N * K < 2**32
+        and (k := _get_kernel()) is not None
+    ):
         if B.dtype != torch.uint8:
             B = B.view(torch.uint8)
         result = k.gemv_4bit(A, B, absmax.view(N, -1), N, blocksize, _QUANT_MAP[quant_type])
