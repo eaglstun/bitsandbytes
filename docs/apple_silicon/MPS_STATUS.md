@@ -9,7 +9,7 @@ Re-verify against `bitsandbytes/_ops.py` and `bitsandbytes/backends/mps/ops.py` 
 this after a rebase.
 
 **Current baseline** (2026-12-12; macOS 27.2.1, torch 2.13.0, Apple Silicon; source build,
-`BNB_MPS_REQUIRE_NATIVE=1`): `tests/test_mps_parity.py` **350 passed, 26 failed**. All 26 are
+`BNB_MPS_REQUIRE_NATIVE=1`): `tests/test_mps_parity.py` **395 passed, 26 failed**. All 26 are
 known and expected; see [Testing traps](#testing-traps).
 
 ---
@@ -52,7 +52,7 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see [Tolerances](#t
 | `int8_mixed_scaled_mm`            | ❌ → `default`                 | composition of the above             | covered via components                             |
 | `int8_double_quant`               | ❌ → `default` (new, [08-fixes](notes/08-fixes.md))       | pure-torch on MPS                    | exact vs cpu; hand-computed values                 |
 | `optimizer_update_32bit`          | ❌ → `default`                 | pure-torch on MPS                    | exact (incl. lion + weight_decay since #1992; [08-fixes](notes/08-fixes.md))  |
-| `optimizer_update_8bit_blockwise` | ✅ `mps` (O2) + `default` (O1)  | **native Metal** adam/lion ([09](notes/09-8bit-optimizers.md)); pure-torch for the rest | adam fp32 ≤1.2e-7, lion fp32 p bit-exact; 5.4x vs O1 (4096², adam fp32) |
+| `optimizer_update_8bit_blockwise` | ✅ **native Metal** (O2–O3)   | fused kernel per optimizer; lamb/lars → pure torch ([09](notes/09-8bit-optimizers.md)) | within per-dtype tolerances; 4.1–5.7x vs pure torch |
 
 **Round-trip reconstruction** (quantize→dequantize on MPS vs same on CPU, seeded randn,
 blocksize ∈ {64, 128, 256, 512}, dtypes fp32/fp16/bf16):
@@ -118,16 +118,17 @@ documented tolerances above are the contract.
 
 Full write-ups in [08-fixes](notes/08-fixes.md).
 
-- **8-bit optimizers work on mps since Phase O1 (pure torch, not yet native).**
-  `optimizer_update_8bit_blockwise` used to raise `NotImplementedError`; it now has a
+- **8-bit optimizers: native on mps (Phases O1–O3).**
+  `optimizer_update_8bit_blockwise` used to raise `NotImplementedError`. Phase O1 added a
   device-agnostic `default` registration (`backends/default/ops.py`) porting the cpu
   reference math (adam/lamb, lion, momentum/lars, rmsprop, adagrad, ademamix; decoupled wd for
   adam/lion/ademamix, coupled for momentum/rmsprop/adagrad). Parity vs the cpu kernel: params
   ≤5e-7, state codes bit-exact for fp32/fp16 inputs; bf16 shows rare ±1 quantization-bucket flips
   (2/4096 measured) from 1-ulp cpu↔mps fp32 differences at bucket midpoints. Covered by
-  `TestOptimizer8bitBlockwiseParity`. Phase O2 made **adam and lion native** (fused Metal
-  kernel, 5.4x over O1); the rest stay pure torch. See [09-8bit-optimizers](notes/09-8bit-optimizers.md)
-  and the plan, [`NEXT_8BIT_OPTIM_PLAN.md`](NEXT_8BIT_OPTIM_PLAN.md).
+  `TestOptimizer8bitBlockwiseParity`. Phases O2–O3 made **momentum, rmsprop, adagrad, adam, lion
+  and ademamix native** (one fused kernel per optimizer, 4.1–5.7x over the pure-torch path); lamb
+  and lars stay pure torch. See [09-8bit-optimizers](notes/09-8bit-optimizers.md) and the plan,
+  [`plans/NEXT_8BIT_OPTIM_PLAN.md`](plans/NEXT_8BIT_OPTIM_PLAN.md).
 - **Lion weight decay**: the `default` optimizer applied coupled decay; fixed upstream (#1992 / #1993).
 - **`int8_double_quant`**: was CUDA-only, so training an 8-bit layer crashed in backward on mps.
   Filling it exposed an upstream weight-gradient bug (#2112); the fix from upstream #2115 is
@@ -184,6 +185,10 @@ any native kernel, is in [00-phase1-audit](notes/00-phase1-audit.md).
   silently falls back to pure torch and the suite still passes, testing nothing.
 - **Rebuild before testing a kernel change.** `wheel.cmake = false`, so `pip install` never re-runs
   CMake: run `cmake -DCOMPUTE_BACKEND=mps -S . && make` first or you test a stale library.
+- **Use `make -B` when editing and rebuilding in a loop.** macOS ships GNU Make 3.81, which
+  compares timestamps at one-second resolution: a source edit within a second of the last build
+  looks up to date, and make silently keeps the old library. This made a deliberately broken
+  kernel pass its tests during O3's sabotage runs.
 - **A worktree build needs all three native files.** `libbitsandbytes_mps.dylib` *and*
   `bitsandbytes.metallib` (without the metallib the native path silently does not load), plus
   `libbitsandbytes_cpu.dylib`: without it the CPU oracle falls back to exact pure torch and the
@@ -210,7 +215,8 @@ decided, kept verbatim; numbers in them describe the build at the time.
 | [06-bf16-gemm](notes/06-bf16-gemm.md) | Phase M5: bf16 `gemm_4bit` via MPSGraph, end-to-end CogView4-6B numbers |
 | [07-fused-backward](notes/07-fused-backward.md) | Phase M6: `gemm_4bit_backward` |
 | [08-fixes](notes/08-fixes.md) | Resolved findings: Lion, `int8_double_quant`, `dequantize_blockwise.out`, 64-bit counts |
-| [09-8bit-optimizers](notes/09-8bit-optimizers.md) | Phases O1–O2: 8-bit blockwise optimizers, native adam + lion |
+| [09-8bit-optimizers](notes/09-8bit-optimizers.md) | Phases O1–O3: 8-bit blockwise optimizers, native for six optimizers |
 
 Completed specs: [`plans/PORT_PLAN.md`](plans/PORT_PLAN.md) (the overall port) and
-[`plans/NEXT_MATMUL_PLAN.md`](plans/NEXT_MATMUL_PLAN.md) (the 4-bit matmul phases).
+[`plans/NEXT_MATMUL_PLAN.md`](plans/NEXT_MATMUL_PLAN.md) (the 4-bit matmul phases) and
+[`plans/NEXT_8BIT_OPTIM_PLAN.md`](plans/NEXT_8BIT_OPTIM_PLAN.md) (the 8-bit optimizers).

@@ -1,11 +1,14 @@
 # Next phase — native 8-bit blockwise optimizers (`optimizer_update_8bit_blockwise`) on Metal
 
+> **Completed** (Phases O1–O3; O4 is this documentation). Kept as the historical spec. What is true now:
+> [`MPS_STATUS.md`](../MPS_STATUS.md); how it went: [09-8bit-optimizers](../notes/09-8bit-optimizers.md).
+
 **Status:** plan, ready to dispatch · **Branch:** `feature/mps-8bit-optim` (off fork `main`)
 **Prereqs merged:** Phases 1–4 (native quant/dequant) + the 4-bit matmul sub-phase (M1–M4). **Executor:** Fable.
 
 Executable spec in the shape of `PORT_PLAN.md` / `NEXT_MATMUL_PLAN.md`. Assumes the reader has NOT surveyed
-the codebase. Line numbers cite a snapshot and **drift** — re-grep before editing. Read `MPS_STATUS.md`
-§7–§9 for how the native pipe / buffer bridge / metallib load / packaging already work — this phase reuses
+the codebase. Line numbers cite a snapshot and **drift** — re-grep before editing. Read [01-quant-kernels](../notes/01-quant-kernels.md)
+and [02-packaging](../notes/02-packaging.md) for how the native pipe / buffer bridge / metallib load / packaging already work — this phase reuses
 all of it.
 
 ---
@@ -96,7 +99,7 @@ README.md` (8-bit optimizers ❌→✅), `README.md` accelerator row (8-bit Opti
 ## §3 — Reuse (do not reinvent)
 
 - Buffer bridge (`data_ptr()` == `id<MTLBuffer>`, offset-0 contract guard), own queue + sync discipline,
-  install-safe metallib load, packaging — all done (`MPS_STATUS.md §7–§9`). New kernels just add functions
+  install-safe metallib load, packaging — all done ([01-quant-kernels](../notes/01-quant-kernels.md), [02-packaging](../notes/02-packaging.md)). New kernels just add functions
   to `csrc/mps_kernels.metal`.
 - The Phase-2/3 `quantize_blockwise` (absmax reduction + code bucketing) and `dequantize_blockwise` MSL
   kernels ARE the state re/dequant machinery — lift their math into the fused optimizer kernel.
