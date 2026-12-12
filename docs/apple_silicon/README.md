@@ -1,7 +1,10 @@
 # bitsandbytes on Apple Silicon (Metal / `mps`)
 
-Preview support for Apple Silicon GPUs via native Metal kernels behind the PyTorch `mps`
-backend. This page is the user/developer-facing summary; the executable spec and the
+Native Metal kernels for Apple Silicon GPUs behind the PyTorch `mps` backend. **This backend
+exists only in this fork** ([eaglstun/bitsandbytes](https://github.com/eaglstun/bitsandbytes)).
+Upstream bitsandbytes has no compiled Metal kernels: on `mps` it tries an optional prebuilt
+kernel from the Hugging Face Hub (macOS 26+ with the `kernels` package) and otherwise runs
+plain PyTorch. This page is the user/developer-facing summary; the executable spec and the
 ground-truth parity audit live alongside it (see [Further reading](#further-reading)).
 
 ## Status at a glance
@@ -11,11 +14,15 @@ ground-truth parity audit live alongside it (see [Further reading](#further-read
 - **Native 4-bit matmul:** `gemv_4bit` (the M=1 inference case) runs through a **fused**
   Metal kernel (dequant + dot product in registers, the dequantized weight matrix is never
   materialized) — measured **3.4–6.2x** over the previous dequant+`F.linear` path.
-  `gemm_4bit` (general M) runs natively for **fp16/fp32** (Metal dequant into a scratch
-  buffer + `MPSMatrixMultiplication`, one command buffer): ~**2.5x** at small M, ~1.5x at
-  medium M, and **~parity with `F.linear` at large M** (the GEMM itself dominates there).
-  **bf16 `gemm_4bit` falls back** to dequant+`F.linear` — `MPSMatrixMultiplication` has no
-  bf16 support (verified on macOS 26.4.1). Numbers: `MPS_STATUS.md` §11.
+  `gemm_4bit` (general M) runs natively in **fp32, fp16 and bf16**: Metal dequant into a
+  scratch buffer, then `MPSMatrixMultiplication` for fp32/fp16 or MPSGraph for bf16
+  (`MPSMatrixMultiplication` has no bf16), all in one command buffer. fp16: ~**2.5x** at
+  small M, ~1.5x at medium M, **~parity with `F.linear` at large M** (the GEMM itself
+  dominates there). bf16: 0.98–2.11x at the CogView4-6B training shapes.
+- **Native fused backward:** `gemm_4bit_backward` (QLoRA's `grad_A`) reuses the same dequant
+  scratch with one command buffer, in all three dtypes. With the bf16 GEMM, it makes a
+  CogView4-6B QLoRA step 15.3% faster than with both switched off (9.39 s → 7.96 s, n=6).
+  Numbers: `MPS_STATUS.md` §11.
 - **Not supported on `mps`:** LLM.int8() and the 8-bit optimizers (see the matrix below).
 - **Graceful fallback:** if the native library is not present, the `mps` backend
   transparently uses a pure-PyTorch implementation — nothing hard-crashes.
@@ -26,26 +33,26 @@ ground-truth parity audit live alongside it (see [Further reading](#further-read
 | ----------- | ------------------------------------------------------------------------- |
 | macOS       | 14 (Sonoma)+                                                              |
 | Hardware    | Apple Silicon (M1 or newer)                                               |
-| PyTorch     | >= 2.4 with MPS (`torch.backends.mps.is_available()` → `True`)            |
+| PyTorch     | >= 2.6 with MPS (`torch.backends.mps.is_available()` → `True`)            |
 | Build only  | CMake >= 3.31.6, Python >= 3.10, Xcode command line tools (`xcrun metal`) |
 
 ## Install / build
 
-Native MPS is shipped inside the built wheel, so a normal install uses the Metal kernels
-when they are packaged for your platform:
+`pip install bitsandbytes` installs **upstream** from PyPI, which does not contain these
+kernels. Build this fork from source:
 
 ```bash
-pip install bitsandbytes
-```
-
-To build from source (development, or a platform without a prebuilt wheel):
-
-```bash
-git clone https://github.com/bitsandbytes-foundation/bitsandbytes.git && cd bitsandbytes/
+git clone https://github.com/eaglstun/bitsandbytes.git && cd bitsandbytes/
 cmake -DCOMPUTE_BACKEND=mps -S .          # in-source: metallib lands next to the dylib
 cmake --build . --config Release          # -> bitsandbytes/libbitsandbytes_mps.dylib + bitsandbytes.metallib
-pip install -e .
+pip install -e . --no-build-isolation
+python -c "from bitsandbytes.backends.mps import ops; print(ops._native_available())"  # True = native active
 ```
+
+The build is two steps on purpose: `pyproject.toml` sets `wheel.cmake = false`, so the pip
+step only packages what is already built and never re-runs CMake. Skip the CMake step after
+changing a kernel and you are testing a stale library. A wheel built from this checkout
+(`pip wheel . --no-build-isolation`) does include both native artifacts (`MPS_STATUS.md` §9).
 
 Build it in-source (`-S .`, build dir at the repo root) so the compiled
 `bitsandbytes.metallib` lands next to `libbitsandbytes_mps.dylib` in the `bitsandbytes/`
@@ -61,7 +68,8 @@ override the metallib path if needed.
 | `quantize_4bit` (NF4/FP4)                            | ✅ native Metal       | packed nibbles + absmax bit-exact; fallback                                                      |
 | `dequantize_4bit` (NF4/FP4)                          | ✅ native Metal       | bit-exact vs CPU; fallback                                                                       |
 | `gemv_4bit` (M=1 inference)                          | ✅ native Metal       | fused dequant+dot kernel, 3.4–6.2x vs dequant+linear; fallback                                   |
-| `gemm_4bit` (general M)                              | ✅ native (fp16/fp32) | dequant + `MPSMatrixMultiplication`; **bf16 falls back** to dequant+linear; large-M ≈ `F.linear` |
+| `gemm_4bit` (general M)                              | ✅ native             | dequant + `MPSMatrixMultiplication` (fp32/fp16) or MPSGraph (bf16); large-M ≈ `F.linear`         |
+| `gemm_4bit_backward` (QLoRA `grad_A`)                | ✅ native             | fused dequant + matmul, fp32/fp16/bf16; fallback                                                 |
 | LLM.int8() (`int8_*` ops)                            | ❌ not supported      | `int8_double_quant` raises `NotImplementedError`; no native int8 path                            |
 | 8-bit optimizers (`optimizer_update_8bit_blockwise`) | ❌ not supported      | raises `NotImplementedError` on `mps`                                                            |
 
@@ -69,14 +77,16 @@ Legend: ✅ native Metal kernel · 〰️ functional but unfused/unoptimized · 
 
 ### Native vs fallback vs unsupported
 
-- **Native (Metal):** the four quant/dequant ops plus the two 4-bit matmuls above. When
+- **Native (Metal):** the four quant/dequant ops plus the 4-bit matmuls (forward and backward) above. When
   `libbitsandbytes_mps.dylib` + `bitsandbytes.metallib` are present and the load-time
   buffer-contract check passes, these dispatch to hand-written Metal kernels (the fp16/fp32
-  `gemm_4bit` additionally routes through `MPSMatrixMultiplication`).
+  `gemm_4bit` additionally routes through `MPSMatrixMultiplication`, bf16 through MPSGraph).
 - **Fallback (pure-PyTorch):** any native op automatically falls back to a pure-PyTorch
   implementation when the native library is absent (unbuilt source checkout, or a wheel
   without the artifacts), and the matmuls also fall back for shapes/dtypes the native path
-  does not accept (bf16 `gemm_4bit`, K not a multiple of 32, non-power-of-two blocksize).
+  does not accept (K not a multiple of 32, non-power-of-two blocksize). For A/B measurement,
+  `BNB_MPS_DISABLE_BF16_GEMM=1` forces the bf16 matmul fallback in both directions and
+  `BNB_MPS_DISABLE_BF16_GEMM_BWD=1` in the backward only.
 - **Unsupported:** LLM.int8() and the 8-bit optimizers. Do not expect these on `mps` yet.
 
 ## Numerics & correctness
@@ -95,9 +105,10 @@ BNB_MPS_REQUIRE_NATIVE=1 pytest tests/test_mps_parity.py -v
 
 ## Known limitations
 
-- **bf16 `gemm_4bit` is not native** — `MPSMatrixMultiplication` supports only
-  fp32/fp16/int8/int16 (verified on macOS 26.4.1), so bf16 batched matmul uses the
-  dequant + `F.linear` fallback. (bf16 `gemv_4bit`, the inference case, IS native/fused.)
+- **bf16 `gemm_4bit` with bias is not bit-exact against the fallback** — the bias is added
+  after the bf16 output is rounded, so ~25% of elements differ by exactly one ulp (double
+  rounding). Without bias it measured bit-exact at the CogView4-6B shapes. fp32/fp16 share the same epilogue design
+  (`MPS_STATUS.md` §11.5).
 - **Large-M `gemm_4bit` is ~parity, not a win** — at M ≳ 2048 the GEMM itself dominates
   and `MPSMatrixMultiplication` ≈ `F.linear`'s own GEMM. The native win is small/medium M
   and gemv.
