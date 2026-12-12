@@ -1,5 +1,7 @@
 # bitsandbytes → Apple Silicon (native Metal) Port Plan
 
+> **Completed.** Kept as the historical spec. What is true now: [`MPS_STATUS.md`](../MPS_STATUS.md).
+
 **Status:** plan, ready to execute · **Branch:** `feature/mps-metal-kernels` · **Executor:** Fable
 **Author of plan:** Claude (Opus 4.8) · **Date:** 2026-07-08
 

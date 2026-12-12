@@ -1,20 +1,23 @@
 # Next phase — native 4-bit matmul (`gemv_4bit` / `gemm_4bit`) on Metal
 
+> **Completed.** Kept as the historical spec. What is true now: [`MPS_STATUS.md`](../MPS_STATUS.md).
+
 **Status:** plan, ready to dispatch cold · **Branch to open:** `feature/mps-matmul` (off origin/main)
 **Prereqs merged:** Phases 1–3 (native quantize/dequantize) + packaging. **Executor:** Fable or a fresh session.
 
 This is an executable spec in the shape of `PORT_PLAN.md`. It assumes the reader has NOT surveyed the
 codebase yet — everything needed to start is here. Line numbers cite a snapshot and **drift**; re-grep
-the symbol before editing. Read `PORT_PLAN.md` for the overall arc and `MPS_STATUS.md` §7–§9 for how the
+the symbol before editing. Read `PORT_PLAN.md` for the overall arc and [01-quant-kernels](../notes/01-quant-kernels.md) and [02-packaging](../notes/02-packaging.md) for how the
 native pipe, buffer bridge, guard, and packaging already work — this phase reuses all of it.
 
 ---
 
 ## §0 — Required reading (do not re-derive)
 
-- `MPS_STATUS.md` — ground truth. Especially §7 (the `data_ptr()`-is-the-`MTLBuffer` bridge, cross-queue
-  sync, install-safe metallib load), §8 (the kernel/dispatch/routing pattern to copy), Sub-task 0 (the
-  load-time buffer-contract guard — already in place, nothing to add).
+- [`MPS_STATUS.md`](../MPS_STATUS.md) — ground truth. Especially, in [01-quant-kernels](../notes/01-quant-kernels.md):
+  Phase 2 (the `data_ptr()`-is-the-`MTLBuffer` bridge, cross-queue sync, install-safe metallib
+  load), Phase 3 (the kernel/dispatch/routing pattern to copy), and Sub-task 0 (the load-time
+  buffer-contract guard — already in place, nothing to add).
 - **`apple-silicon` skill**, files:
   - `mps-matrix-multiplication.md` — `MPSMatrixMultiplication` GEMM (the "route matmul through MPS"
     option). **Read before choosing the design fork below.**
@@ -42,7 +45,7 @@ The `mps` backend registers `gemv_4bit`, `gemv_4bit.out`, and `gemm_4bit`
   (`dequantize_blockwise` + offset, ~L435–439), then `B_dq = _dequantize_4bit_impl(...);
 return F.linear(A, B_dq, bias)` (~L451–452).
 - Since Phase 3, `_dequantize_4bit_impl` routes to the **native** Metal dequant kernel when available
-  (`MPS_STATUS.md` §8). So the pipeline today is: **native Metal dequant of B → materialize full fp/bf16
+  ([01-quant-kernels](../notes/01-quant-kernels.md)). So the pipeline today is: **native Metal dequant of B → materialize full fp/bf16
   B_dq in memory → PyTorch MPS `F.linear`**.
 
 Op signatures (from `bitsandbytes/_ops.py`, re-grep before editing):
@@ -145,13 +148,13 @@ either way.
 ## §4 — Reuse (do not reinvent)
 
 - **Buffer bridge:** torch MPS `tensor.data_ptr()` **is** the `id<MTLBuffer>` — cast the ctypes `void*`
-  directly (`MPS_STATUS.md` §7). The load-time guard (`bnb_mps_check_buffer_contract` /
+  directly ([01-quant-kernels](../notes/01-quant-kernels.md)). The load-time guard (`bnb_mps_check_buffer_contract` /
   `verify_buffer_contract()`) is already in place; no new guard needed.
 - **Sync:** own command queue; `torch.mps.synchronize()` before the call, `waitUntilCompleted` after
-  (`MPS_STATUS.md` §7). For the MPSMatMul route, dequant + GEMM go on the **same** command buffer.
+  ([01-quant-kernels](../notes/01-quant-kernels.md)). For the MPSMatMul route, dequant + GEMM go on the **same** command buffer.
 - **Metallib load:** `dladdr`-relative, install-safe, already done. New kernels just add functions to
   `csrc/mps_kernels.metal` (built `-fno-fast-math`).
-- **Packaging:** already ships the dylib + metallib in the wheel (`MPS_STATUS.md` §9) — no change.
+- **Packaging:** already ships the dylib + metallib in the wheel ([02-packaging](../notes/02-packaging.md)) — no change.
 - **Dispatch/registration pattern:** copy an existing `extern "C"` entry + `get_pipeline` + `dispatch_*`
   in `mps_ops.mm`, the argtypes block in `cextension.py`, and the `if _native_available(): ... else
 <fallback>` routing in `mps/ops.py`. All three already exist for four ops.

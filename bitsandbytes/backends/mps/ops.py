@@ -163,8 +163,8 @@ def _dequantize_blockwise_native(
     With `out` (the .out overload) the result is written into it and None is returned. The
     kernel writes straight into `out` only when `out` is itself a valid kernel target -- fp32,
     contiguous, storage_offset 0 -- since a view's data_ptr() is base+offset, not an MTLBuffer
-    (§11.4). Anything else is filled from an fp32 temporary via copy_, which also applies the
-    same cast as the non-out path.
+    (docs/apple_silicon/notes/05-sync-and-offsets.md). Anything else is filled from an fp32
+    temporary via copy_, which also applies the same cast as the non-out path.
     """
     A_flat = _ensure_native_buffer(A.reshape(-1))
     if A_flat.dtype != torch.uint8:
@@ -555,7 +555,7 @@ def _gemm_4bit_native(
     optional bias epilogue adds bias[N] -- all on the same command buffer. Compared with the
     dequant + F.linear fallback this removes the torch round-trip and its second sync (the
     per-call cross-queue sync is what dominates wall-clock at small/medium M -- see the
-    Phase M2 finding in MPS_STATUS.md).
+    Phase M2 finding in docs/apple_silicon/notes/04-gemv-gemm.md).
 
     fp32/fp16 run the GEMM through MPSMatrixMultiplication; bf16 runs it through MPSGraph,
     which has a bf16 matmul where MPSMatrixMultiplication hard-asserts on anything but
