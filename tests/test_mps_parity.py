@@ -1114,6 +1114,74 @@ class TestMatmul4bitParity:
 class TestInt8Parity:
     """LLM.int8() ops on mps all resolve to the "default" (pure-torch) kernels."""
 
+    # ---- int8_double_quant (formerly a known gap: NotImplementedError on mps and cpu) ----
+
+    def test_int8_double_quant_hand_computed(self):
+        """Independent of any implementation: values worked out by hand.
+
+        col absmax = [4, 2], row absmax = [2, 4]. 1*127/4 = 31.75 -> 32; 1*127/2 = 63.5 -> 64
+        (torch.round is half-to-even, and 64 is even); 0.5*127/4 = 15.875 -> 16.
+        """
+        A = torch.tensor([[1.0, -2.0], [4.0, 0.5]], dtype=torch.float16, device="mps")
+        q_row, q_col, row_stats, col_stats, outlier_cols = torch.ops.bitsandbytes.int8_double_quant(A)
+
+        assert q_row.tolist() == [[64, -127], [127, 16]]
+        assert q_col.tolist() == [[32, -127], [127, 32]]
+        assert row_stats.tolist() == [2.0, 4.0]
+        assert col_stats.tolist() == [4.0, 2.0]
+        assert q_row.dtype == q_col.dtype == torch.int8
+        assert row_stats.dtype == col_stats.dtype == torch.float32
+        assert outlier_cols is None  # threshold 0: no outlier handling at all
+
+    # 2-D only: the default int8_vectorwise_quant this builds on does not handle N-D input
+    # (upstream #2062). MatMul8bitLt flattens to 2-D before calling, so real use is 2-D.
+    @pytest.mark.parametrize("threshold", [0.0, 6.0])
+    @pytest.mark.parametrize("shape", [(64, 128), (300, 512)], ids=["64x128", "300x512"])
+    def test_int8_double_quant(self, threshold, shape):
+        torch.manual_seed(1337)
+        A = torch.randn(*shape, dtype=torch.float16)
+        if threshold > 0.0:
+            A.view(-1, shape[-1])[3, 7] = 9.0  # outliers in two columns
+            A.view(-1, shape[-1])[10, 50] = -12.0
+
+        res_cpu = torch.ops.bitsandbytes.int8_double_quant(A.clone(), threshold=threshold)
+        A_mps = A.to("mps")
+        res_mps = torch.ops.bitsandbytes.int8_double_quant(A_mps, threshold=threshold)
+
+        assert torch.equal(A_mps.cpu(), A)  # input is not left modified
+        for name, m, c in zip(["q_row", "q_col", "row_stats", "col_stats"], res_mps[:4], res_cpu[:4]):
+            assert m.dtype == c.dtype, name
+            assert torch.equal(m.cpu(), c), name
+        if threshold > 0.0:
+            assert sorted(res_mps[4].cpu().tolist()) == [7, 50]
+            assert torch.equal(res_mps[4].cpu(), res_cpu[4])
+            # outliers are excluded from the column stats, and their column codes are zeroed
+            assert res_mps[1].view(-1, shape[-1]).cpu()[3, 7] == 0
+        else:
+            assert res_mps[4] is None and res_cpu[4] is None
+
+    def test_linear8bitlt_trains_with_fp16_weights(self):
+        """The user-visible bug: training an 8-bit layer's own weights crashed on mps.
+
+        MatMul8bitLt needs int8_double_quant whenever the weight requires grad
+        (has_fp16_weights=True); the frozen-weight path never calls it. Check the weight
+        gradient against a plain fp32 reference: int8 quantization of both factors costs
+        about a percent, so a wrong (or transposed) gradient would be far off.
+        """
+        torch.manual_seed(1337)
+        lin = bitsandbytes.nn.Linear8bitLt(256, 128, has_fp16_weights=True, threshold=6.0).to("mps")
+        W = lin.weight.detach().float().clone()
+        x = torch.randn(32, 256, device="mps", dtype=torch.float16)
+        g = torch.randn(32, 128, device="mps", dtype=torch.float16)
+
+        lin(x).backward(g)
+
+        assert lin.weight.grad is not None
+        ref = g.float().t() @ x.float()
+        rel = (lin.weight.grad.float() - ref).norm() / ref.norm()
+        assert rel < 0.05, f"relative error {rel:.4f}"
+        assert torch.equal(lin.weight.detach().float(), W)  # backward must not touch the weight
+
     def test_int8_linear_matmul(self):
         torch.manual_seed(1337)
         A = torch.randint(-128, 127, (10, 20), dtype=torch.int8)
@@ -1272,12 +1340,6 @@ class TestKnownGapsOnMps:
     implementation has been registered: move the op into the parity tests above and
     update MPS_STATUS.md.
     """
-
-    def test_int8_double_quant_missing(self):
-        A = torch.randn(10, 20, dtype=torch.float16, device="mps")
-
-        with pytest.raises(NotImplementedError):
-            torch.ops.bitsandbytes.int8_double_quant(A)
 
     def test_optimizer_update_8bit_blockwise_missing(self):
         g = torch.randn(256, device="mps")

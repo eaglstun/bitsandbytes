@@ -177,6 +177,32 @@ def _(A: torch.Tensor, threshold=0.0):
     return out_row, row_stats, outlier_cols
 
 
+@register_kernel("bitsandbytes::int8_double_quant", "default")
+def _(
+    A: torch.Tensor,
+    threshold=0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    # Same algorithm as the CUDA registration, which is itself pure torch apart from the
+    # row-wise op: row-wise quant via int8_vectorwise_quant (outlier columns detected there),
+    # then column-wise absmax with outliers excluded, then a column-wise quant.
+    quant_row, row_stats, outlier_cols = torch.ops.bitsandbytes.int8_vectorwise_quant.default(A, threshold=threshold)
+
+    if not A.is_floating_point():
+        raise ValueError(f"A must be a floating point tensor, got {A.dtype}")
+    absA = A.abs().view(-1, A.shape[-1])
+    outlier_mask = None
+    if threshold > 0.0:
+        outlier_mask = absA >= threshold
+        absA.masked_fill_(outlier_mask, 0.0)
+    col_stats = absA.amax(dim=0).float()
+
+    if outlier_mask is not None:
+        A = A.masked_fill(outlier_mask.view(A.shape), 0.0)
+    quant_col = torch.round(A.mul(127.0) / col_stats.unsqueeze(0)).to(torch.int8)
+
+    return quant_row, quant_col, row_stats, col_stats, outlier_cols
+
+
 @register_kernel("bitsandbytes::quantize_blockwise", "default")
 def _(A: torch.Tensor, code: torch.Tensor, blocksize: int) -> tuple[torch.Tensor, torch.Tensor]:
     A_flat = A.reshape(-1).float()

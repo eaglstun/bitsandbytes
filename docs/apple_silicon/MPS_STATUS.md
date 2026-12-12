@@ -78,7 +78,7 @@ Parity = max deviation vs the CPU oracle with seeded inputs (see §3 for toleran
 | `int8_mm_dequant`                 | ❌ → `default`                 | pure-torch on MPS                    | exact                                              |
 | `int8_scaled_mm`                  | ❌ → `default`                 | composition of the above             | exact                                              |
 | `int8_mixed_scaled_mm`            | ❌ → `default`                 | composition of the above             | covered via components                             |
-| `int8_double_quant`               | ❌ (cuda only, no default)     | **`NotImplementedError`**            | — (gap; also unavailable on cpu)                   |
+| `int8_double_quant`               | ❌ → `default` (new, §5)       | pure-torch on MPS                    | exact vs cpu; hand-computed values                 |
 | `optimizer_update_32bit`          | ❌ → `default`                 | pure-torch on MPS                    | exact (incl. lion + weight_decay since #1992; §5)  |
 | `optimizer_update_8bit_blockwise` | ❌ (cpu/cuda/xpu, no default)  | **`NotImplementedError`**            | — (gap: 8-bit optimizers unusable on mps)          |
 
@@ -158,7 +158,23 @@ Verified against the plan's §1 claims, at `777c145`:
    `test_lion_weight_decay_decoupled_parity`.
 2. **8-bit optimizers are unusable on mps** — `optimizer_update_8bit_blockwise` has no
    mps/default registration and raises `NotImplementedError`.
-3. **`int8_double_quant` is CUDA-only** — raises on mps _and_ on cpu.
+3. **`int8_double_quant` — gap closed, and it hid an upstream gradient bug.** It was CUDA-only,
+   so on mps (and cpu) it raised `NotImplementedError`. That was not cosmetic: `MatMul8bitLt`
+   calls it whenever the int8 weight itself trains, so `Linear8bitLt(has_fp16_weights=True)`
+   **crashed in backward on mps** (frozen-weight use never calls it, which is why "LLM.int8()
+   works on mps" looked true). There is now a pure-torch `default` registration, a direct port
+   of the CUDA one (which is pure torch apart from the row-wise op). It covers mps and cpu.
+   Filling the gap exposed an **upstream bug** (bitsandbytes-foundation/bitsandbytes#2112):
+   since the LLM.int8() refactor (#1401, Dec 2024) `MatMul8bitLt.backward` has paired the
+   *row*-quantized `grad_output` with *column* scales, so the weight gradient is ~23% off on
+   every device (0.2338 relative error vs an fp32 reference; 0.0075 with the matching tensor,
+   measured identical on cpu and mps). Filling the gap without fixing that would have turned a
+   loud crash into silently wrong training, so the fix from upstream PR #2115 (open) is
+   backported **verbatim**, keeping the next upstream sync conflict-free.
+   `test_linear8bitlt_trains_with_fp16_weights` checks the gradient against fp32 and fails at
+   ~26% with the backport reverted. N-D input is not supported because the default
+   `int8_vectorwise_quant` underneath does not handle it (upstream #2062); `MatMul8bitLt`
+   flattens to 2-D first. A zero column divides by zero exactly as on CUDA.
 4. **`dequantize_blockwise.out` — gap closed.** It used to raise `NotImplementedError` on mps
    (only cuda/xpu registered the `.out` overload), so `F.dequantize_blockwise(..., out=buf)`
    crashed. It now runs the same native kernel as the non-`out` op, with CUDA's dtype/shape
