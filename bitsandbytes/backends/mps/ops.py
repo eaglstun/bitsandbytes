@@ -197,9 +197,17 @@ def _dequantize_blockwise_native(
 # NOTE: dequantize_blockwise was previously MISSING on the mps backend (fell through to the
 # "default" pure-torch kernel). This adds a real mps registration -- native when available,
 # else the same pure-torch compute the default backend uses.
+# Below this size pure torch beats the native kernel even uncompiled (eager), because a native
+# call pays a fixed cross-queue sync while torch's own queue pipelines. Measured crossover: eager
+# 0.220 vs native 0.288 ms at 2^21 elements, 0.473 vs 0.313 at 2^22. The hot caller is the
+# nested-absmax decode on every Linear4bit forward with compress_statistics=True (the default):
+# routing it here cuts that forward 22-28%. Both paths are bit-exact against the reference.
+_DEQUANTIZE_BLOCKWISE_TORCH_MAX_NUMEL = 1 << 21
+
+
 @register_kernel("bitsandbytes::dequantize_blockwise", "mps")
 def _(A: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor, blocksize: int, dtype: torch.dtype) -> torch.Tensor:
-    if _native_available():
+    if _native_available() and A.numel() > _DEQUANTIZE_BLOCKWISE_TORCH_MAX_NUMEL:
         return _dequantize_blockwise_native(A, absmax, code, blocksize, dtype)
     return _dequantize_blockwise_compute(A.reshape(-1), absmax, code, blocksize, dtype).reshape(A.shape)
 
@@ -303,12 +311,25 @@ def _(
     quant_type: str,
     quant_storage: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if _native_available():
-        return _quantize_4bit_native(A, blocksize, quant_type, quant_storage)
+    # Routing (measured; see docs/apple_silicon/MPS_STATUS.md "How an op resolves on mps"):
+    # - NF4 with an even element count: the Hub kernel first. Bit-exact against the reference and
+    #   2.6-8.4x faster than the native kernel, which pays a cross-queue sync per call. For an odd
+    #   count the Hub kernel writes a literal 0 padding nibble where the reference quantizes 0.0
+    #   (code 7): no value changes, but the packed bytes would, so odd counts skip it.
+    # - FP4: NEVER the Hub kernel. It rounds values that belong at +-0.6667 down to +-0.5 (~10-16%
+    #   of codes on randn, always farther from the true value). Native or pure torch, both exact.
     # The Hub kernel takes the element count as a 32-bit int.
-    if blocksize in (64, 128, 256, 512) and A.numel() < 2**31 and (k := _get_kernel()) is not None:
+    if (
+        quant_type == "nf4"
+        and A.numel() % 2 == 0
+        and blocksize in (64, 128, 256, 512)
+        and A.numel() < 2**31
+        and (k := _get_kernel()) is not None
+    ):
         packed, absmax = k.quantize_4bit(A.contiguous(), blocksize, _QUANT_MAP[quant_type])
         return _packed_as_storage(packed, quant_storage), absmax
+    if _native_available():
+        return _quantize_4bit_native(A, blocksize, quant_type, quant_storage)
     return _quantize_4bit_fallback(A, blocksize, quant_type, quant_storage)
 
 
@@ -357,15 +378,17 @@ def _dequantize_4bit_impl(
     if A.dtype != torch.uint8:
         A = A.view(torch.uint8)
 
-    # Native hand-written Metal kernel when available (any blocksize).
-    if _native_available():
-        return _dequantize_4bit_native(A, absmax, blocksize, quant_type, shape, dtype)
-
-    # Use HF Hub kernel when supported. It takes the element count as a 32-bit int.
+    # The Hub kernel first when it covers the call: bit-exact against the reference for NF4 and
+    # FP4, and 1.6-9.7x faster than the native kernel (which pays a cross-queue sync per call).
+    # It takes the element count as a 32-bit int.
     numel = prod(shape)
     if blocksize in (64, 128, 256, 512) and numel < 2**31 and (k := _get_kernel()) is not None:
         out = k.dequantize_4bit(A, absmax, blocksize, _QUANT_MAP[quant_type], numel, dtype)
         return out.reshape(shape)
+
+    # Native hand-written Metal kernel otherwise (any blocksize).
+    if _native_available():
+        return _dequantize_4bit_native(A, absmax, blocksize, quant_type, shape, dtype)
 
     # Fallback to implementation from default backend.
     code = _get_4bit_code(quant_type, A.device)
